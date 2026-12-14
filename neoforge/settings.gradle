@@ -1,0 +1,14 @@
+pluginManagement {
+	repositories {
+		gradlePluginPortal()
+		maven { url = 'https://maven.neoforged.net/releases' }
+	}
+	plugins {
+		id 'net.neoforged.moddev' version moddev_version
+	}
+}
+
+rootProject.name = 'wardenworks-anti-esp-neoforge'
+
+// One subproject per Minecraft version. Each has its own copy of the code (the game code differs a lot between them).
+include 'mc1.21.11', 'mc1.21.1'

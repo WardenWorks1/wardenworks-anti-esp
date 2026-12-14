@@ -1,0 +1,90 @@
+package dev.wardenworks.antiesp.core;
+
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongArrayList;
+import net.minecraft.server.level.ServerLevel;
+import org.jspecify.annotations.Nullable;
+
+/** What one player was sent of the hidden caves, and what of them they've actually seen. */
+final class CaveView {
+	/** Per sent chunk, per section: blocks this player got as fill. null = none, Bits.FULL = all. */
+	final Long2ObjectOpenHashMap<long[][]> covered = new Long2ObjectOpenHashMap<>();
+	/** Hidden blocks this player has seen (so they get them for real), per section. */
+	Long2ObjectOpenHashMap<long[]> shown = new Long2ObjectOpenHashMap<>();
+	int shownCount;
+
+	/** Close by: looked at again every time the eye moves to another block. */
+	final CaveSight.Pass near = new CaveSight.Pass(true);
+	/** Further out: looked at in the background, a bit every tick. */
+	final CaveSight.Pass far = new CaveSight.Pass(false);
+	/** Standing still: a finer look close by, for blocks only a sliver of is in sight (done once per spot). */
+	final CaveSight.Pass fine = new CaveSight.Pass(false);
+	/** Long range: lines from the eye out to their view distance. */
+	final CaveSight.Rays rays = new CaveSight.Rays();
+	/** Ticks since the close look was last started (how long the player has been standing still). */
+	int stillTicks;
+	/** Blocks that just opened up where this player can see (dug out, exploded): looked at from next tick on. */
+	final LongArrayList opened = new LongArrayList();
+	/** Blocks known to be in this player's sight (they aimed at them): the next look goes on from them. */
+	final LongArrayList confirmed = new LongArrayList();
+	/** Blocks this player broke in the last few ticks, and when: theirs, so in their sight whatever the lines say. */
+	final it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap broke = new it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap();
+	/** Something nearby changed (cave entrances, lots of blocks): look again from scratch. */
+	boolean lookAgain;
+	/** Something changed while the far look was running: do a full one once it's done. */
+	boolean farStale;
+	/** Where the last full far look started. */
+	double fullX, fullY, fullZ;
+	/** Chunks a look ran into before they were loaded: when one gets sent, look again. */
+	final it.unimi.dsi.fastutil.longs.LongOpenHashSet blind = new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
+
+	/** Per chunk, per section: blocks to send for real at the end of the tick. */
+	final Long2ObjectOpenHashMap<long[][]> pending = new Long2ObjectOpenHashMap<>();
+	final it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap pendingCount = new it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap();
+
+	@Nullable ServerLevel level;
+	/** Where `shown` was started from (it's dropped when the player goes far away, to keep it small). */
+	double originX, originY, originZ;
+	boolean started;
+	int nearX, nearY, nearZ;
+	boolean nearDone;
+	/** Something close by was found this tick: send it now. Otherwise reveals wait for the far look (or FLUSH_EVERY). */
+	boolean urgent;
+	int sinceFlush;
+	/** Breaks looked at right away this tick (a few at most: very fast mining waits for the end of the tick). */
+	long breakTick = -1;
+	int breakLooks;
+	/** Sight work done for this player (stats). */
+	long units;
+
+	/** Still working out what this player can see. */
+	boolean busy() {
+		return near.active || far.active;
+	}
+
+	void resetRegion() {
+		shown = new Long2ObjectOpenHashMap<>();
+		shownCount = 0;
+		near.stop();
+		far.stop();
+		fine.stop();
+		rays.stop();
+		stillTicks = 0;
+		opened.clear();
+		confirmed.clear();
+		broke.clear();
+		lookAgain = false;
+		farStale = false;
+		blind.clear();
+		started = false;
+		nearDone = false;
+	}
+
+	void reset() {
+		resetRegion();
+		covered.clear();
+		pending.clear();
+		pendingCount.clear();
+		level = null;
+	}
+}

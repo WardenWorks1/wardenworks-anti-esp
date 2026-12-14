@@ -1,0 +1,121 @@
+plugins {
+	id 'java-library'
+	id 'net.neoforged.moddev'
+}
+
+version = "${mod_version}+mc${minecraft_version}-neoforge"
+group = mod_group_id
+
+base {
+	archivesName = "wardenworks-anti-esp"
+}
+
+// The self test (a server that spawns "spy" players and checks every packet they get).
+// It is only used by `runSelftest` / `runRealworld` and never ends up in the released jar.
+sourceSets {
+	selftest {
+		compileClasspath += sourceSets.main.output
+		runtimeClasspath += sourceSets.main.output
+	}
+	// Empty: the jartest run uses it so none of the dev classes are on the classpath, only the jar in mods/.
+	jartest {
+	}
+}
+
+neoForge {
+	version = neo_version
+	// Mojang mappings (the default). No Parchment: the code only needs the official names.
+	addModdingDependenciesTo(sourceSets.selftest)
+	addModdingDependenciesTo(sourceSets.jartest)
+
+	mods {
+		"${mod_id}" {
+			sourceSet(sourceSets.main)
+		}
+		"wardenworks_antiesp_selftest" {
+			sourceSet(sourceSets.selftest)
+		}
+	}
+
+	runs {
+		configureEach {
+			jvmArgument '-Xmx2G'
+			programArgument '--nogui'
+			logLevel = org.slf4j.event.Level.INFO
+		}
+		selftest {
+			server()
+			gameDirectory = file('run-selftest')
+			sourceSet = sourceSets.selftest
+			systemProperty 'wardenworks.selftest', 'true'
+		}
+		// A plain server with only the built jar in run-jartest/mods (no dev classes): checks the jar itself loads.
+		jartest {
+			server()
+			gameDirectory = file('run-jartest')
+			sourceSet = sourceSets.jartest
+			loadedMods = []
+		}
+		// Same tests' real-terrain part: a normal world (fixed seed), digging to bedrock, spectator, dying.
+		realworld {
+			server()
+			gameDirectory = file('run-realworld')
+			sourceSet = sourceSets.selftest
+			systemProperty 'wardenworks.selftest', 'true'
+			systemProperty 'wardenworks.selftest.mode', 'realworld'
+		}
+	}
+}
+
+dependencies {
+	testImplementation "org.junit.jupiter:junit-jupiter:5.11.4"
+	testImplementation "com.google.code.gson:gson:2.11.0"
+	testRuntimeOnly "org.junit.platform:junit-platform-launcher"
+}
+
+def props = [
+	minecraft_version_range: minecraft_version_range,
+	neo_version_range      : neo_version_range,
+	mod_id                 : mod_id,
+	mod_name               : mod_name,
+	mod_license            : mod_license,
+	mod_version            : version,
+]
+processResources {
+	inputs.properties props
+	filesMatching("META-INF/neoforge.mods.toml") {
+		expand props
+	}
+}
+
+tasks.withType(JavaCompile).configureEach {
+	options.encoding = 'UTF-8'
+	options.release = 21
+}
+
+java {
+	sourceCompatibility = JavaVersion.VERSION_21
+	targetCompatibility = JavaVersion.VERSION_21
+}
+
+test {
+	useJUnitPlatform()
+}
+
+jar {
+	from(rootProject.file("LICENSE")) {
+		rename { "${it}_wardenworks-anti-esp" }
+	}
+}
+
+// Puts the built jar in run-jartest/mods for the jartest run.
+tasks.register('copyJarForTest', Copy) {
+	dependsOn jar
+	from jar.archiveFile
+	into file('run-jartest/mods')
+}
+tasks.matching { it.name == 'runJartest' }.configureEach {
+	dependsOn 'copyJarForTest'
+	// Lets you type server commands (or pipe them in, like `printf 'antiesp status\nstop\n' | ./gradlew runJartest`).
+	standardInput = System.in
+}

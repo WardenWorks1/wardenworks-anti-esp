@@ -1,0 +1,82 @@
+// No ForgeGradle here. Every ForgeGradle 7 release needs Java 25 to set up, and ForgeGradle 6 can't set up 1.21.11.
+// Forge 1.21.11 runs on Mojang's names, so the mod is compiled straight against the jars of a real Forge server
+// (installed into .server/ by the official Forge installer). The jar is used as compiled, no remapping.
+plugins {
+	id 'java'
+}
+
+base {
+	archivesName = 'wardenworks-anti-esp-forge'
+}
+
+version = "${project.version}+mc${minecraft_version}"
+
+def forgeId = "${minecraft_version}-${forge_version}"
+def serverDir = layout.projectDirectory.dir('.server')
+
+repositories {
+	maven { url = 'https://maven.minecraftforge.net/' }
+	mavenCentral()
+}
+
+configurations {
+	installer
+}
+
+// Everything the server runs with, minus the unpatched vanilla jars (the Forge server jar is the patched game).
+def serverJars = fileTree(dir: serverDir.dir('libraries'), include: '**/*.jar',
+		exclude: ['net/minecraft/server/**', '**/*-shim.jar'])
+
+dependencies {
+	installer "net.minecraftforge:forge:${forgeId}:installer"
+	// Forge ships MixinExtras inside a wrapper jar, so compile against the plain one.
+	compileOnly 'io.github.llamalad7:mixinextras-common:0.4.1'
+	compileOnly 'org.jspecify:jspecify:1.0.0'
+	compileOnly serverJars
+
+	testImplementation serverJars
+	testImplementation 'org.junit.jupiter:junit-jupiter:5.11.4'
+	testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+def installServer = tasks.register('installServer', JavaExec) {
+	description = 'Installs a plain Forge dedicated server into .server/ (compile classpath and self-test server).'
+	def marker = serverDir.file("libraries/net/minecraftforge/forge/${forgeId}/forge-${forgeId}-server.jar")
+	outputs.file marker
+	onlyIf { !marker.asFile.exists() }
+	classpath = configurations.installer
+	mainClass = 'net.minecraftforge.installer.SimpleInstaller'
+	args '--installServer', serverDir.asFile.absolutePath
+	workingDir = serverDir
+	maxHeapSize = '1G'
+	doFirst { serverDir.asFile.mkdirs() }
+}
+
+tasks.withType(JavaCompile).configureEach {
+	dependsOn installServer
+	options.encoding = 'UTF-8'
+	options.release = 21
+}
+
+processResources {
+	def props = [version: project.version, minecraft_version: minecraft_version]
+	inputs.properties props
+	filesMatching('META-INF/mods.toml') {
+		expand props
+	}
+}
+
+jar {
+	from('LICENSE') {
+		rename { "${it}_wardenworks-anti-esp" }
+	}
+	manifest {
+		attributes['MixinConfigs'] = 'wardenworks_antiesp.mixins.json'
+		attributes['Implementation-Version'] = project.version
+	}
+}
+
+test {
+	useJUnitPlatform()
+}
+

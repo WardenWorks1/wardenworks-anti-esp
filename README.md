@@ -3,11 +3,13 @@
 Grab a jar from [Releases](../../releases):
 
 - **Fabric** (1.21 to 1.21.11): needs Fabric API. It's one jar, it loads the right build for your version.
-- **Paper / Purpur / Spigot** (1.21 to 1.21.11): needs Java 21. PacketEvents is already inside.
+- **Paper, Purpur, Spigot** (1.21 to 1.21.11): one plugin jar for all three. Needs Java 21, PacketEvents is already inside.
+- **Forge** (1.21.11 or 1.21.1): pick the jar for your version.
+- **NeoForge** (1.21.11 or 1.21.1): pick the jar for your version.
 
 On Paper or Purpur, turn off the built-in anti-xray (`anticheat.anti-xray.enabled: false` in the world config) or the two will fight over chunks.
 
-It's still a beta. Fabric on 1.21.11 is what we've tested the most. The older Fabric builds compile but haven't been run on a real server yet, and the plugin is newer too. If something breaks, open an issue.
+It's still a beta. Fabric, Forge and NeoForge on 1.21.11 passed our spy tests. The 1.21.1 Forge and NeoForge builds start fine but haven't been tested much, the older Fabric builds haven't been run on a real server yet, and the plugin is newer too. If something breaks, open an issue.
 
 ## What it hides
 
@@ -32,7 +34,7 @@ You need op or `wardenworks.antiesp.admin`. Give staff `wardenworks.antiesp.bypa
 
 ## Config
 
-- Fabric: `config/wardenworks-anti-esp.json`
+- Fabric, Forge, NeoForge: `config/wardenworks-anti-esp.json`
 - Plugin: `plugins/WardenWorksAntiESP/wardenworks-anti-esp.json`
 
 Every option has a comment in the file.
@@ -43,7 +45,7 @@ It gets 3 ms per tick by default and pushes anything left over to the next tick.
 
 ## Stats
 
-The Fabric version sends a small anonymous ping every 30 minutes so we can count how many servers use it. It has a random server id, the mod version, the Minecraft version and the player count. No names or chat, and we don't save IPs. Put `"stats": false` in the config to turn it off. The plugin doesn't send anything.
+The Fabric, Forge and NeoForge versions send a small anonymous ping every 30 minutes so we can count how many servers use it. It has a random server id, the mod version, the Minecraft version and the player count. No names or chat, and we don't save IPs. Put `"stats": false` in the config to turn it off. The plugin doesn't send anything.
 
 ## Building
 
@@ -53,9 +55,11 @@ You need Java 21.
 cd fabric && ./gradlew build          # Fabric 1.21.11
 cd fabric-legacy && ./gradlew build   # Fabric 1.21 to 1.21.10
 cd plugin && ./gradlew build          # Paper / Purpur / Spigot
+cd forge/mc1.21.11 && ./gradlew build # Forge 1.21.11 (or forge/mc1.21.1)
+cd neoforge && ./gradlew build        # NeoForge 1.21.11 and 1.21.1
 ```
 
-Jars end up in each folder's `build/libs`.
+Jars end up in each folder's `build/libs`. The first Forge build downloads a Forge server into `.server/` to compile against.
 
 ## Found a bypass?
 

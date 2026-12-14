@@ -1,0 +1,27 @@
+{
+	"required": true,
+	"minVersion": "0.8",
+	"package": "dev.wardenworks.antiesp.mixin",
+	"compatibilityLevel": "JAVA_21",
+	"mixins": [
+		"AzimuthConnectionMixin",
+		"BlockConnectionMixin",
+		"ChunkConnectionMixin",
+		"ChunkMapAccessor",
+		"ChunkPacketDataMixin",
+		"EntityMixin",
+		"LevelChunkMixin",
+		"LivingEntityAccessor",
+		"LivingEntityWaypointMixin",
+		"PlayerAccessor",
+		"PlayerChunkSenderMixin",
+		"ServerCommonPacketListenerImplMixin",
+		"ServerLevelMixin",
+		"ServerPlayerGameModeMixin",
+		"ServerPlayerMixin",
+		"TrackedEntityAccessor"
+	],
+	"injectors": {
+		"defaultRequire": 1
+	}
+}

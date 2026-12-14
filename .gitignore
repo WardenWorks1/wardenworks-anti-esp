@@ -20,6 +20,8 @@ bin/
 # minecraft test runs
 run/
 run-*/
+.server/
+selftest-report*.txt
 
 # java
 hs_err_*.log

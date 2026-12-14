@@ -1,0 +1,238 @@
+package dev.wardenworks.antiesp;
+
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.google.gson.stream.JsonReader;
+import java.io.IOException;
+import java.io.Reader;
+import java.io.StringReader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.UUID;
+
+/** config/wardenworks-anti-esp.json. Comments are allowed. Missing settings get their default. */
+public final class Config {
+	public static final List<String> DEFAULT_BLOCKS = List.of(
+			"minecraft:chest", "minecraft:trapped_chest", "minecraft:barrel", "minecraft:ender_chest",
+			"minecraft:shulker_box", "minecraft:white_shulker_box", "minecraft:orange_shulker_box",
+			"minecraft:magenta_shulker_box", "minecraft:light_blue_shulker_box", "minecraft:yellow_shulker_box",
+			"minecraft:lime_shulker_box", "minecraft:pink_shulker_box", "minecraft:gray_shulker_box",
+			"minecraft:light_gray_shulker_box", "minecraft:cyan_shulker_box", "minecraft:purple_shulker_box",
+			"minecraft:blue_shulker_box", "minecraft:brown_shulker_box", "minecraft:green_shulker_box",
+			"minecraft:red_shulker_box", "minecraft:black_shulker_box",
+			"minecraft:spawner", "minecraft:trial_spawner", "minecraft:vault",
+			"minecraft:hopper", "minecraft:dropper", "minecraft:dispenser", "minecraft:crafter",
+			"minecraft:furnace", "minecraft:blast_furnace", "minecraft:smoker", "minecraft:brewing_stand");
+
+	public static final class Hide {
+		public boolean players = true;
+		public boolean mobs = true;
+		public boolean armorStands = true;
+		public boolean itemFrames = true;
+		public boolean minecarts = true;
+		public boolean boats = true;
+		public boolean droppedItems = false;
+	}
+
+	public boolean enabled = true;
+	public Hide hide = new Hide();
+	public boolean hideBlocks = true;
+	public List<String> hiddenBlocks = new ArrayList<>(DEFAULT_BLOCKS);
+	public boolean hideCaves = true;
+	public List<String> caveWorlds = new ArrayList<>(List.of("minecraft:overworld"));
+	public int caveOpenDepth = 8;
+	public int caveEntranceDistance = 16;
+	public int caveRevealDistance = 0;
+	public int caveSightMargin = 3;
+	public int caveFloodRadius = 64;
+	public int caveFloodMaxBlocks = 100000;
+	public double alwaysVisibleDistance = 4.0;
+	public double blockAlwaysVisibleDistance = 5.0;
+	public int hideDelayTicks = 20;
+	public boolean showTeammates = true;
+	public boolean showGlowing = true;
+	public int combatShowTicks = 60;
+	public boolean thirdPersonCameras = true;
+	public boolean predictMovement = true;
+	public double entityPadding = 0.3;
+	public boolean spoofHealth = true;
+	public boolean stripEquipment = true;
+	public boolean fuzzSounds = true;
+	public int soundGrid = 8;
+	public boolean protectLocatorBar = true;
+	public double tickBudgetMs = 3.0;
+	public List<String> disabledWorlds = new ArrayList<>();
+	public String bypassPermission = "wardenworks.antiesp.bypass";
+	public boolean stats = true;
+	public String statsUrl = "";
+	public String statsServerId = "";
+
+	private static final Gson GSON = new GsonBuilder().create();
+
+	public static Config load(Path file) throws IOException {
+		Config c = new Config();
+		if (Files.exists(file)) {
+			try (Reader r = new StringReader(Files.readString(file, StandardCharsets.UTF_8))) {
+				JsonReader jr = new JsonReader(r);
+				jr.setLenient(true); // allows // comments
+				Config read = GSON.fromJson(jr, Config.class);
+				if (read != null) c = read;
+			}
+		}
+		c.fix();
+		Files.createDirectories(file.getParent());
+		Files.writeString(file, c.toCommentedJson(), StandardCharsets.UTF_8);
+		return c;
+	}
+
+	private void fix() {
+		if (hide == null) hide = new Hide();
+		if (hiddenBlocks == null) hiddenBlocks = new ArrayList<>(DEFAULT_BLOCKS);
+		if (disabledWorlds == null) disabledWorlds = new ArrayList<>();
+		if (caveWorlds == null) caveWorlds = new ArrayList<>(List.of("minecraft:overworld"));
+		caveOpenDepth = (int) clamp(caveOpenDepth, 2, 12);
+		caveEntranceDistance = (int) clamp(caveEntranceDistance, 0, 48);
+		caveRevealDistance = (int) clamp(caveRevealDistance, 0, 8);
+		caveSightMargin = (int) clamp(caveSightMargin, 0, 6);
+		caveFloodRadius = (int) clamp(caveFloodRadius, 16, 128);
+		caveFloodMaxBlocks = (int) clamp(caveFloodMaxBlocks, 1000, 1_000_000);
+		if (bypassPermission == null || bypassPermission.isBlank()) bypassPermission = "wardenworks.antiesp.bypass";
+		if (statsUrl == null) statsUrl = "";
+		// Made once and kept, so one server counts as one server. Random: it says nothing about the server.
+		if (statsServerId == null || !statsServerId.matches("[A-Za-z0-9-]{8,64}")) statsServerId = UUID.randomUUID().toString();
+		alwaysVisibleDistance = clamp(alwaysVisibleDistance, 0, 64);
+		blockAlwaysVisibleDistance = clamp(blockAlwaysVisibleDistance, 0, 64);
+		hideDelayTicks = (int) clamp(hideDelayTicks, 0, 200);
+		combatShowTicks = (int) clamp(combatShowTicks, 0, 1200);
+		entityPadding = clamp(entityPadding, 0, 2);
+		soundGrid = (int) clamp(soundGrid, 2, 64);
+		tickBudgetMs = clamp(tickBudgetMs, 0.5, 40);
+	}
+
+	private static double clamp(double v, double lo, double hi) {
+		return Double.isNaN(v) ? lo : Math.max(lo, Math.min(hi, v));
+	}
+
+	private static String list(List<String> items, String indent) {
+		if (items.isEmpty()) return "[]";
+		StringBuilder b = new StringBuilder("[\n");
+		for (int i = 0; i < items.size(); i++) {
+			b.append(indent).append("  ").append(GSON.toJson(items.get(i)));
+			if (i < items.size() - 1) b.append(',');
+			b.append('\n');
+		}
+		return b.append(indent).append(']').toString();
+	}
+
+	private static String num(double d) {
+		return d == Math.rint(d) ? String.format(Locale.ROOT, "%.1f", d) : String.valueOf(d);
+	}
+
+	public String toCommentedJson() {
+		return """
+				// WardenWorks Anti-ESP settings. Run /antiesp reload after you change something.
+				// Players only get sent what they could really see. Things behind walls are not sent at all,
+				// so ESP, tracers, chest ESP and freecam have nothing to show.
+				{
+				  // Turn the whole mod on or off.
+				  "enabled": %s,
+
+				  // What gets hidden while it's behind walls.
+				  // Projectiles, bosses, and display entities are never hidden.
+				  "hide": {
+				    "players": %s,
+				    "mobs": %s,
+				    "armorStands": %s,
+				    "itemFrames": %s,
+				    "minecarts": %s,
+				    "boats": %s,
+				    "droppedItems": %s
+				  },
+
+				  // Hide chests, barrels, spawners and the other blocks below until a player can see them.
+				  // Hidden blocks are sent as the block around them (or air), so chest ESP and x-ray show nothing.
+				  "hideBlocks": %s,
+				  "hiddenBlocks": %s,
+
+				  // Anti-freecam / anti-x-ray: caves, tunnels, ores and bases a player can't see are sent as solid
+				  // stone (deepslate below y=0). Only blocks with a clear line from your eye are sent for real.
+				  "hideCaves": %s,
+				  // Worlds where caves are hidden. The Nether is left out because it's all under a roof.
+				  "caveWorlds": %s,
+				  // Air this many blocks from the open sky counts as open (cave mouths, overhangs, under trees).
+				  "caveOpenDepth": %d,
+				  // Cave entrances this close to you are looked into, so you can see in from outside.
+				  "caveEntranceDistance": %d,
+				  // Extra blocks around you that are always real. 0 = only what you can see (best against x-ray).
+				  "caveRevealDistance": %d,
+				  // Close by (24 blocks), blocks touching air you can see are sent too, plus this many blocks of the
+				  // cave past it. Hides the loading (it happens just out of view) and blocks you only see a sliver of
+				  // show at once. 0 = strictly only what's in sight.
+				  "caveSightMargin": %d,
+				  // How far (in blocks) you can see into hidden caves, and the most blocks checked per look.
+				  "caveFloodRadius": %d,
+				  "caveFloodMaxBlocks": %d,
+
+				  // Things closer than this (in blocks) are always shown.
+				  "alwaysVisibleDistance": %s,
+				  "blockAlwaysVisibleDistance": %s,
+
+				  // How long something stays shown after it goes out of sight (20 ticks = 1 second).
+				  // Stops things from popping in and out at corners.
+				  "hideDelayTicks": %d,
+
+				  // Always show teammates and pets to each other.
+				  "showTeammates": %s,
+				  // Always show glowing entities (players expect to see them through walls).
+				  "showGlowing": %s,
+				  // Keep showing someone you're fighting for this many ticks, even behind a wall.
+				  "combatShowTicks": %d,
+
+				  // Also check from the F5 (third person) camera spots, so F5 players don't see pop-in.
+				  "thirdPersonCameras": %s,
+				  // Also check from where the player will be in a moment (helps with lag and fast movement).
+				  "predictMovement": %s,
+				  // Makes entities a bit bigger for the checks (in blocks), so they show a little early.
+				  "entityPadding": %s,
+
+				  // Other players' health and absorption are sent as full, so health ESP shows nothing.
+				  "spoofHealth": %s,
+				  // Other players' armor and items are sent without durability, enchantments (the glint stays) or stack size.
+				  "stripEquipment": %s,
+				  // Sounds from hidden players, mobs and chests are moved to the middle of a grid square
+				  // this many blocks wide. You still hear them, but sound ESP can't find the exact spot.
+				  "fuzzSounds": %s,
+				  "soundGrid": %d,
+				  // Locator bar: hidden players only show their direction, never their exact position.
+				  "protectLocatorBar": %s,
+
+				  // Most time (in ms) the mod may use each tick. If it runs out, it carries on next tick.
+				  "tickBudgetMs": %s,
+
+				  // Worlds where nothing is hidden, for example "minecraft:the_end".
+				  "disabledWorlds": %s,
+
+				  // Players with this permission see everything (for staff). Works with LuckPerms.
+				  "bypassPermission": %s,
+
+				  // Anonymous usage stats, so we can count how many servers use Anti-ESP. Every 30 minutes this sends
+				  // the random id below, the mod and Minecraft version, and how many players are online. Nothing else:
+				  // no IP addresses, player names or chat are stored. Set to false to turn it off.
+				  "stats": %s,
+				  // Where stats go. Leave empty for WardenWorks.
+				  "statsUrl": %s,
+				  "statsServerId": %s
+				}
+				""".formatted(enabled, hide.players, hide.mobs, hide.armorStands, hide.itemFrames, hide.minecarts,
+				hide.boats, hide.droppedItems, hideBlocks, list(hiddenBlocks, "  "), hideCaves, list(caveWorlds, "  "),
+				caveOpenDepth, caveEntranceDistance, caveRevealDistance, caveSightMargin, caveFloodRadius, caveFloodMaxBlocks, num(alwaysVisibleDistance),
+				num(blockAlwaysVisibleDistance), hideDelayTicks, showTeammates, showGlowing, combatShowTicks,
+				thirdPersonCameras, predictMovement, num(entityPadding), spoofHealth, stripEquipment, fuzzSounds,
+				soundGrid, protectLocatorBar, num(tickBudgetMs), list(disabledWorlds, "  "), GSON.toJson(bypassPermission),
+				stats, GSON.toJson(statsUrl), GSON.toJson(statsServerId));
+	}
+}

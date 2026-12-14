@@ -1,0 +1,21 @@
+modLoader="javafml"
+loaderVersion="[1,)"
+license="MIT"
+
+[[mods]]
+modId="wardenworks_antiesp_selftest"
+version="1.0.0"
+displayName="WardenWorks Anti-ESP self test"
+description='''
+Dev only. Spawns spy players that record every packet and checks nothing hidden leaks.
+'''
+
+[[mixins]]
+config="wardenworks_antiesp_selftest.mixins.json"
+
+[[dependencies.wardenworks_antiesp_selftest]]
+modId="wardenworks_antiesp"
+type="required"
+versionRange="[0,)"
+ordering="AFTER"
+side="BOTH"

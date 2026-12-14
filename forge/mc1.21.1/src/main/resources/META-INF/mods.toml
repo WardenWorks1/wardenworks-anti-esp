@@ -1,0 +1,27 @@
+modLoader="javafml"
+loaderVersion="[52,)"
+license="MIT"
+
+[[mods]]
+modId="wardenworks_antiesp"
+version="${version}"
+displayName="WardenWorks Anti-ESP"
+authors="WardenWorks"
+logoFile="assets/wardenworks_antiesp/icon.png"
+description='''Server-side anti-ESP: players only receive what they could actually see.'''
+# Server-side only. Clients don't need it, with or without Forge.
+displayTest="IGNORE_SERVER_VERSION"
+
+[[dependencies.wardenworks_antiesp]]
+    modId="forge"
+    mandatory=true
+    versionRange="[52,)"
+    ordering="NONE"
+    side="SERVER"
+
+[[dependencies.wardenworks_antiesp]]
+    modId="minecraft"
+    mandatory=true
+    versionRange="[${minecraft_version}]"
+    ordering="NONE"
+    side="SERVER"

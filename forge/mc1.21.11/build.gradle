@@ -1,0 +1,139 @@
+// No ForgeGradle here. Every ForgeGradle 7 release needs Java 25 to set up, and ForgeGradle 6 can't set up 1.21.11.
+// Forge 1.21.11 runs on Mojang's names, so the mod is compiled straight against the jars of a real Forge server
+// (installed into .server/ by the official Forge installer). The jar is used as compiled, no remapping.
+plugins {
+	id 'java'
+}
+
+base {
+	archivesName = 'wardenworks-anti-esp-forge'
+}
+
+version = "${project.version}+mc${minecraft_version}"
+
+def forgeId = "${minecraft_version}-${forge_version}"
+def serverDir = layout.projectDirectory.dir('.server')
+
+// The self test (a server that spawns "spy" players and checks every packet they get).
+// It's its own small mod jar, only used by `./gradlew runSelftest`, never shipped.
+sourceSets {
+	selftest {
+		compileClasspath += sourceSets.main.compileClasspath + sourceSets.main.output
+	}
+}
+
+repositories {
+	maven { url = 'https://maven.minecraftforge.net/' }
+	mavenCentral()
+}
+
+configurations {
+	installer
+}
+
+// Everything the server runs with, minus the unpatched vanilla jars (the Forge server jar is the patched game).
+def serverJars = fileTree(dir: serverDir.dir('libraries'), include: '**/*.jar',
+		exclude: ['net/minecraft/server/**', '**/*-shim.jar'])
+
+dependencies {
+	installer "net.minecraftforge:forge:${forgeId}:installer"
+	// Forge ships MixinExtras inside a wrapper jar, so compile against the plain one.
+	compileOnly 'io.github.llamalad7:mixinextras-common:0.5.4'
+	compileOnly serverJars
+	selftestCompileOnly serverJars
+
+	testImplementation serverJars
+	testImplementation 'org.junit.jupiter:junit-jupiter:5.11.4'
+	testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+def installServer = tasks.register('installServer', JavaExec) {
+	description = 'Installs a plain Forge dedicated server into .server/ (compile classpath and self-test server).'
+	def marker = serverDir.file("libraries/net/minecraftforge/forge/${forgeId}/forge-${forgeId}-server.jar")
+	outputs.file marker
+	onlyIf { !marker.asFile.exists() }
+	classpath = configurations.installer
+	mainClass = 'net.minecraftforge.installer.SimpleInstaller'
+	args '--installServer', serverDir.asFile.absolutePath
+	workingDir = serverDir
+	maxHeapSize = '1G'
+	doFirst { serverDir.asFile.mkdirs() }
+}
+
+tasks.withType(JavaCompile).configureEach {
+	dependsOn installServer
+	options.encoding = 'UTF-8'
+	options.release = 21
+}
+
+processResources {
+	def props = [version: project.version, minecraft_version: minecraft_version]
+	inputs.properties props
+	filesMatching('META-INF/mods.toml') {
+		expand props
+	}
+}
+
+jar {
+	from('LICENSE') {
+		rename { "${it}_wardenworks-anti-esp" }
+	}
+	manifest {
+		attributes['MixinConfigs'] = 'wardenworks_antiesp.mixins.json'
+		attributes['Implementation-Version'] = project.version
+	}
+}
+
+def selftestJar = tasks.register('selftestJar', Jar) {
+	archiveClassifier = 'selftest'
+	from sourceSets.selftest.output
+	manifest {
+		attributes['MixinConfigs'] = 'wardenworks_antiesp_selftest.mixins.json'
+	}
+}
+
+test {
+	useJUnitPlatform()
+}
+
+// ------------------------------------------------------------------ self test on a real Forge server
+//
+// `./gradlew runSelftest` / `./gradlew runRealworld` copy the release jar and the self-test jar into the run folder's
+// mods/ and start the Forge server from .server/ there. The self test writes selftest-report.txt into the run folder
+// and stops the server. Delete run-*/config, run-*/world and run-*/selftest-report.txt before a run.
+
+def selftestRun = { String name, String runDir, int port, String mode ->
+	tasks.register(name, Exec) {
+		group = 'verification'
+		dependsOn installServer, tasks.named('jar'), selftestJar
+		def dir = layout.projectDirectory.dir(runDir).asFile
+		def mainJar = tasks.named('jar').flatMap { it.archiveFile }
+		def testJar = selftestJar.flatMap { it.archiveFile }
+		def server = serverDir.asFile
+		def template = file("selftest/${mode}.properties")
+		workingDir = dir
+		doFirst {
+			dir.mkdirs()
+			def mods = new File(dir, 'mods')
+			mods.mkdirs()
+			mods.listFiles().each { it.delete() }
+			[mainJar.get().asFile, testJar.get().asFile].each {
+				java.nio.file.Files.copy(it.toPath(), new File(mods, it.name).toPath())
+			}
+			['libraries', "forge-${forgeId}-shim.jar"].each { n ->
+				def link = new File(dir, n).toPath()
+				if (!java.nio.file.Files.exists(link, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+					java.nio.file.Files.createSymbolicLink(link, new File(server, n).toPath())
+				}
+			}
+			new File(dir, 'eula.txt').text = 'eula=true\n'
+			def props = new File(dir, 'server.properties')
+			if (!props.exists()) props.text = template.text.replace('@PORT@', port.toString())
+		}
+		commandLine 'java', '-Xmx2G', '-Dwardenworks.selftest=true', "-Dwardenworks.selftest.mode=${mode}",
+				"@libraries/net/minecraftforge/forge/${forgeId}/unix_args.txt", '--nogui'
+	}
+}
+
+selftestRun('runSelftest', 'run-selftest', 25621, 'arena')
+selftestRun('runRealworld', 'run-realworld', 25622, 'realworld')
