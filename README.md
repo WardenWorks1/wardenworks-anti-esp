@@ -1,11 +1,3 @@
-# WardenWorks Anti-ESP
-
-Server-side anti-ESP for Minecraft. If a player can't see something, the server just doesn't send it to them, so there's nothing for a hacked client to show. ESP, x-ray and freecam end up seeing walls and stone.
-
-Players don't need to install anything.
-
-![Without Anti-ESP vs with Anti-ESP](pictures/01-what-a-cheat-client-sees.png)
-
 ## Download
 
 Grab a jar from [Releases](../../releases):
