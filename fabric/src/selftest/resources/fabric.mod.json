@@ -1,0 +1,12 @@
+{
+	"schemaVersion": 1,
+	"id": "wardenworks_antiesp_selftest",
+	"version": "1.0.0",
+	"name": "WardenWorks Anti-ESP self test",
+	"description": "Dev only. Spawns spy players that record every packet and checks nothing hidden leaks.",
+	"license": "MIT",
+	"environment": "*",
+	"entrypoints": { "main": ["dev.wardenworks.antiesp.selftest.SelfTest"] },
+	"mixins": ["wardenworks_antiesp_selftest.mixins.json"],
+	"depends": { "wardenworks_antiesp": "*" }
+}

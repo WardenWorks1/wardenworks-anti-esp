@@ -1,0 +1,72 @@
+plugins {
+	id 'java'
+	id 'com.gradleup.shadow' version '9.6.1'
+}
+
+base {
+	archivesName = 'wardenworks-anti-esp'
+}
+
+allprojects {
+	repositories {
+		mavenCentral()
+		maven { url = 'https://repo.papermc.io/repository/maven-public/' }
+		maven { url = 'https://repo.codemc.io/repository/maven-releases/' }
+	}
+}
+
+dependencies {
+	// Paper API 1.21: the oldest we support. Paper-only parts (Folia schedulers, tick end event) are only used
+	// when the server has them, so the jar also runs on Spigot.
+	compileOnly 'io.papermc.paper:paper-api:1.21-R0.1-SNAPSHOT'
+	// Ships with the server (Paper and Spigot both have it).
+	compileOnly 'it.unimi.dsi:fastutil:8.5.12'
+	testImplementation 'it.unimi.dsi:fastutil:8.5.12'
+	// PacketEvents is bundled (moved to our own package so it never clashes with another copy).
+	implementation "com.github.retrooper:packetevents-spigot:${project.packetevents_version}"
+
+	testImplementation 'org.junit.jupiter:junit-jupiter:5.11.4'
+	testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+	testImplementation 'io.papermc.paper:paper-api:1.21-R0.1-SNAPSHOT'
+}
+
+java {
+	toolchain {
+		languageVersion = JavaLanguageVersion.of(21)
+	}
+}
+
+tasks.withType(JavaCompile).configureEach {
+	// 1.21 needs Java 21 anyway.
+	options.release = 21
+	options.encoding = 'UTF-8'
+}
+
+processResources {
+	def v = project.version
+	inputs.property 'version', v
+	filesMatching('plugin.yml') {
+		expand 'version': v
+	}
+}
+
+shadowJar {
+	archiveClassifier = ''
+	relocate 'io.github.retrooper.packetevents', 'dev.wardenworks.antiesp.libs.packetevents.impl'
+	relocate 'com.github.retrooper.packetevents', 'dev.wardenworks.antiesp.libs.packetevents.api'
+	relocate 'net.kyori', 'dev.wardenworks.antiesp.libs.kyori'
+	from('LICENSE') {
+		rename { "${it}_wardenworks-anti-esp" }
+	}
+	mergeServiceFiles()
+}
+
+jar {
+	archiveClassifier = 'plain'
+}
+
+tasks.build.dependsOn shadowJar
+
+test {
+	useJUnitPlatform()
+}

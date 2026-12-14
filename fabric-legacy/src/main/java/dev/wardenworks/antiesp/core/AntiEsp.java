@@ -1,0 +1,879 @@
+package dev.wardenworks.antiesp.core;
+
+import dev.wardenworks.antiesp.Compat;
+import dev.wardenworks.antiesp.Config;
+import dev.wardenworks.antiesp.los.LineOfSight;
+import dev.wardenworks.antiesp.los.WorldOccluder;
+import dev.wardenworks.antiesp.mixin.ChunkMapAccessor;
+import dev.wardenworks.antiesp.mixin.TrackedEntityAccessor;
+import dev.wardenworks.antiesp.net.PacketFilter;
+import it.unimi.dsi.fastutil.longs.LongArrayList;
+import java.nio.file.Path;
+import java.util.HashMap;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Map;
+import me.lucko.fabric.api.permissions.v0.Permissions;
+import net.fabricmc.loader.api.FabricLoader;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.SectionPos;
+import net.minecraft.core.Direction;
+import net.minecraft.network.protocol.Packet;
+import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket;
+import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ChunkMap;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.Leashable;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.ChestBlock;
+import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.ChestType;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.material.Fluids;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.Vec3;
+import org.jspecify.annotations.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+/**
+ * The brain of the mod.
+ *
+ * Entities: vanilla only sends an entity to a player when Entity.broadcastToPlayer says yes. We add
+ * "and the player can see it" to that check (see EntityMixin). Every tick we re-check what each player
+ * can see and tell vanilla to start or stop sending entities whose answer changed.
+ *
+ * Blocks: chests and the like are swapped out of chunk data and block updates until the player can see them.
+ */
+public final class AntiEsp {
+	public static final Logger LOG = LoggerFactory.getLogger("WardenWorks Anti-ESP");
+	public static final Path CONFIG_FILE = FabricLoader.getInstance().getConfigDir().resolve("wardenworks-anti-esp.json");
+
+	public static Config config = new Config();
+	private static @Nullable MinecraftServer server;
+	private static final Map<ServerLevel, WorldOccluder> OCCLUDERS = new IdentityHashMap<>();
+	private static long tick;
+	private static int rotation;
+	private static boolean warned;
+
+	// Stats for /antiesp status (rolling over the last 100 ticks).
+	private static final long[] tickNanos = new long[100];
+	private static long maxNanos;
+	public static long checks, skips, flips, budgetHits, reveals, rehides, rehideSent, rehideSkipped, ownPackets;
+	/** Anti-ESP's own packets by kind (for the stats and the self test). */
+	public static final it.unimi.dsi.fastutil.objects.Object2LongOpenHashMap<String> ownByKind = new it.unimi.dsi.fastutil.objects.Object2LongOpenHashMap<>();
+
+	public static void countOwn(ServerPlayer to, Packet<?> p) {
+		ownPackets++;
+		view(to).ownPackets++;
+		ownByKind.addTo(p.getClass().getSimpleName().replace("Clientbound", "").replace("Packet", ""), 1);
+	}
+	/** How long the last tick took, in nanoseconds. */
+	public static long lastTickNanos;
+	/** A cached sight answer is trusted for at most this long, even if nothing seems to have changed. */
+	private static final int MAX_REUSE = 100;
+
+	private AntiEsp() {
+	}
+
+	// ---------------------------------------------------------------- setup
+
+	public static void reload() {
+		try {
+			config = Config.load(CONFIG_FILE);
+		} catch (Exception e) {
+			LOG.error("[Anti-ESP] Couldn't read {}, using defaults: {}", CONFIG_FILE, e.toString());
+			config = new Config();
+		}
+		Rules.load(config, LOG);
+		Caves.clear();
+	}
+
+	public static void start(MinecraftServer s) {
+		server = s;
+		paused = false;
+		OCCLUDERS.clear();
+		Changes.clear();
+		Caves.clear();
+	}
+
+	public static void stop() {
+		server = null;
+		OCCLUDERS.clear();
+		Changes.clear();
+		Caves.clear();
+	}
+
+	public static boolean active() {
+		return config.enabled && server != null;
+	}
+
+	public static @Nullable MinecraftServer server() {
+		return server;
+	}
+
+	public static long now() {
+		return tick;
+	}
+
+	static void problem(Throwable t) {
+		if (!warned) {
+			warned = true;
+			LOG.error("[Anti-ESP] Something went wrong. Showing everything for this check (fail-open).", t);
+		}
+	}
+
+	public static WorldOccluder occluder(ServerLevel level) {
+		return OCCLUDERS.computeIfAbsent(level, WorldOccluder::new);
+	}
+
+	public static ViewerState view(ServerPlayer p) {
+		return ((ViewerHolder) p).wardenworks$view();
+	}
+
+	public static void resetViewer(ServerPlayer p) {
+		view(p).reset();
+	}
+
+	public static void forgetChunk(ServerPlayer p, ChunkPos pos) {
+		ViewerState v = view(p);
+		v.clearChunk(pos.toLong());
+		v.caves.covered.remove(pos.toLong());
+		v.caves.pending.remove(pos.toLong());
+		v.caves.pendingCount.remove(pos.toLong());
+	}
+
+	// ---------------------------------------------------------------- who sees what
+
+	/** Players that see everything: spectators, staff with the bypass permission, disabled worlds. */
+	/**
+	 * Turned off with /antiesp off: everyone sees everything, the same way spectators do, so what was hidden is sent
+	 * right away. /antiesp on hides it all again. Not saved: it's back on after a restart.
+	 */
+	public static boolean paused;
+
+	public static boolean exempt(ServerPlayer viewer, ViewerState v) {
+		if (paused) return true;
+		if (viewer.isSpectator()) return true;
+		if (!config.disabledWorlds.isEmpty()
+				&& config.disabledWorlds.contains(Compat.level(viewer).dimension().location().toString())) {
+			return true;
+		}
+		if (tick >= v.bypassCheckAt) {
+			v.bypassCheckAt = tick + 100;
+			try {
+				v.bypass = Permissions.check(viewer, config.bypassPermission, false);
+			} catch (Throwable t) {
+				v.bypass = false;
+			}
+		}
+		return v.bypass;
+	}
+
+	/** Things a player is always allowed to see, walls or not. */
+	static boolean alwaysShow(ServerPlayer viewer, Entity target) {
+		Entity root = target.getRootVehicle();
+		if (root == viewer.getRootVehicle()) return true; // riding together
+		if (config.showGlowing && (target.isCurrentlyGlowing() || root.isCurrentlyGlowing())) return true;
+		if (config.showTeammates && (viewer.isAlliedTo(target) || target.isAlliedTo(viewer))) return true;
+		if (target instanceof Leashable l && l.getLeashHolder() == viewer) return true;
+		if (config.combatShowTicks > 0 && target instanceof LivingEntity le) {
+			if (viewer.getLastHurtByMob() == le && viewer.tickCount - viewer.getLastHurtByMobTimestamp() < config.combatShowTicks) {
+				return true;
+			}
+			if (viewer.getLastHurtMob() == le && viewer.tickCount - viewer.getLastHurtMobTimestamp() < config.combatShowTicks) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	static LineOfSight.Origins origins(ServerPlayer viewer, ViewerState v, WorldOccluder occ) {
+		LineOfSight.Origins o = v.origins;
+		if (o.tick == tick) return o;
+		o.tick = tick;
+		o.clear();
+		Vec3 eye = viewer.getEyePosition();
+		o.add(eye.x, eye.y, eye.z);
+		if (config.predictMovement) {
+			double vx = viewer.getX() - viewer.xo, vy = viewer.getY() - viewer.yo, vz = viewer.getZ() - viewer.zo;
+			double speed = Math.sqrt(vx * vx + vy * vy + vz * vz);
+			if (speed > 0.03) {
+				int ticks = Math.max(2, Math.min(8, viewer.connection.latency() / 50 + 2));
+				double len = Math.min(speed * ticks, 6.0);
+				LineOfSight.addClipped(o, occ, eye.x, eye.y, eye.z, vx / speed, vy / speed, vz / speed, len);
+			}
+		}
+		if (config.thirdPersonCameras) {
+			Vec3 look = viewer.getViewVector(1.0F);
+			LineOfSight.addClipped(o, occ, eye.x, eye.y, eye.z, -look.x, -look.y, -look.z, 4.0);
+			LineOfSight.addClipped(o, occ, eye.x, eye.y, eye.z, look.x, look.y, look.z, 4.0);
+		}
+		return o;
+	}
+
+	/** Can the player see this entity right now (or is it one they always see)? */
+	static boolean seen(ServerPlayer viewer, ViewerState v, Entity target, WorldOccluder occ) {
+		if (alwaysShow(viewer, target)) return true;
+		return entityLos(origins(viewer, v, occ), occ, entityBox(target));
+	}
+
+	/** Same as seen(), but reuses the last answer when neither side moved and no blocks changed in between. */
+	private static boolean seenCached(ServerPlayer viewer, ViewerState v, ViewerState.Pair p, Entity target, WorldOccluder occ) {
+		if (alwaysShow(viewer, target)) return true;
+		LineOfSight.Origins o = origins(viewer, v, occ);
+		AABB box = entityBox(target);
+		long sig = o.signature() * 31 + boxHash(box);
+		if (p.sig == sig && tick - p.checkedAt < MAX_REUSE && !Changes.changedSince(Compat.level(viewer), p.checkedAt,
+				Math.min(o.min(0), box.minX) - 1, Math.min(o.min(2), box.minZ) - 1, Math.max(o.max(0), box.maxX) + 1, Math.max(o.max(2), box.maxZ) + 1)) {
+			skips++;
+			return p.lastResult;
+		}
+		boolean r = entityLos(o, occ, box);
+		p.sig = sig;
+		p.checkedAt = tick;
+		p.lastResult = r;
+		return r;
+	}
+
+	private static long boxHash(AABB b) {
+		long h = Double.doubleToLongBits(b.minX);
+		h = h * 1_000_003L ^ Double.doubleToLongBits(b.minY);
+		h = h * 1_000_003L ^ Double.doubleToLongBits(b.minZ);
+		h = h * 1_000_003L ^ Double.doubleToLongBits(b.maxX);
+		h = h * 1_000_003L ^ Double.doubleToLongBits(b.maxY);
+		return h * 1_000_003L ^ Double.doubleToLongBits(b.maxZ);
+	}
+
+	/** The box we test: the entity with its riders, a bit of padding, stretched the way it's moving. */
+	private static AABB entityBox(Entity target) {
+		Entity root = target.getRootVehicle();
+		AABB box = root.getBoundingBox();
+		if (root != target || !root.getPassengers().isEmpty()) {
+			for (Entity p : root.getIndirectPassengers()) box = box.minmax(p.getBoundingBox());
+		}
+		double mx = target.getX() - target.xo, my = target.getY() - target.yo, mz = target.getZ() - target.zo;
+		if (mx * mx + my * my + mz * mz > 100) mx = my = mz = 0; // teleported, not moving
+		return box.inflate(config.entityPadding).expandTowards(mx * 2, my * 2, mz * 2);
+	}
+
+	private static boolean entityLos(LineOfSight.Origins o, WorldOccluder occ, AABB box) {
+		checks++;
+		double d = LineOfSight.distanceToBox(o.eyeX(), o.eyeY(), o.eyeZ(), box.minX, box.minY, box.minZ, box.maxX, box.maxY, box.maxZ);
+		if (d <= config.alwaysVisibleDistance) return true;
+		int detail = d <= 16 ? 2 : d <= 48 ? 1 : 0;
+		return LineOfSight.canSeeEntityBox(o, occ, box.minX, box.minY, box.minZ, box.maxX, box.maxY, box.maxZ, detail, d <= 32);
+	}
+
+	/** Hidden things close by are checked every tick, far ones less often. Visible ones only need checking for the hide delay. */
+	private static int entityInterval(double distSq, boolean visible) {
+		int i = distSq <= 16 * 16 ? 1 : distSq <= 32 * 32 ? 2 : distSq <= 64 * 64 ? 4 : 8;
+		return visible ? Math.max(i, 10) : i;
+	}
+
+	private static void apply(ViewerState v, ViewerState.Pair p, boolean seen) {
+		if (seen) {
+			p.lastSeen = tick;
+			v.setVisible(p, true);
+		} else if (tick - p.lastSeen >= config.hideDelayTicks) {
+			v.setVisible(p, false);
+		}
+	}
+
+	/** Called by vanilla (through EntityMixin) every time it decides whether to send an entity to a player. */
+	public static boolean allowBroadcast(Entity target, ServerPlayer viewer) {
+		if (!active()) return true;
+		MinecraftServer s = server;
+		if (s == null || !s.isSameThread()) return true;
+		try {
+			if (!Rules.hideableEntity(target, config)) return true;
+			ViewerState v = view(viewer);
+			if (exempt(viewer, v)) return true;
+			v.checkJump(viewer.getX(), viewer.getY(), viewer.getZ());
+			ViewerState.Pair p = v.pairs.get(target.getId());
+			if (p == null) {
+				p = v.newPair(target.getId());
+				boolean seen = seen(viewer, v, target, occluder(Compat.level(viewer)));
+				p.lastSeen = seen ? tick : Long.MIN_VALUE / 4;
+				v.setVisible(p, seen);
+				p.epoch = v.epoch;
+				v.schedule(p, tick + entityInterval(viewer.distanceToSqr(target), seen));
+			} else if (!p.visible && p.epoch != v.epoch) {
+				apply(v, p, seen(viewer, v, target, occluder(Compat.level(viewer))));
+				p.epoch = v.epoch;
+			}
+			return p.visible;
+		} catch (Throwable t) {
+			problem(t);
+			return true;
+		}
+	}
+
+	/** For the locator bar: true unless we know the player can see this entity. */
+	public static boolean hideWaypoint(LivingEntity source, ServerPlayer receiver) {
+		if (!active() || !config.protectLocatorBar) return false;
+		MinecraftServer s = server;
+		if (s == null || !s.isSameThread()) return false;
+		try {
+			if (!Rules.hideableEntity(source, config)) return false;
+			ViewerState v = view(receiver);
+			if (exempt(receiver, v)) return false;
+			if (config.showTeammates && (receiver.isAlliedTo(source) || source.isAlliedTo(receiver))) return false;
+			return !v.isEntityVisible(source.getId());
+		} catch (Throwable t) {
+			problem(t);
+			return false;
+		}
+	}
+
+	// ---------------------------------------------------------------- every tick
+
+	static long tickNumber() {
+		return tick;
+	}
+
+	public static void tick(MinecraftServer s) {
+		tick++;
+		if (!active()) {
+			tickNanos[(int) (tick % tickNanos.length)] = 0;
+			lastTickNanos = 0;
+			return;
+		}
+		long start = System.nanoTime();
+		long budget = (long) (config.tickBudgetMs * 1_000_000);
+		if (tick % 200 == 0) Changes.prune(tick - MAX_REUSE - 20);
+		for (WorldOccluder occ : OCCLUDERS.values()) occ.reset();
+		List<ServerPlayer> players = s.getPlayerList().getPlayers();
+		try {
+			Caves.tick(players);
+		} catch (Throwable t) {
+			problem(t);
+		}
+		int n = players.size();
+		boolean outOfTime = false;
+		if (n > 0) {
+			int first = Math.floorMod(rotation++, n);
+			for (int i = 0; i < n; i++) {
+				ServerPlayer viewer = players.get((first + i) % n);
+				try {
+					ViewerState v = view(viewer);
+					boolean ex = exempt(viewer, v);
+					if (ex != v.wasExempt) {
+						v.wasExempt = ex;
+						if (ex) v.rehide = null;
+						else startRehide(viewer, v);
+					}
+					if (!outOfTime) outOfTime = tickViewer(viewer, start, budget);
+					flushShown(viewer, v);
+					boolean late = outOfTime || System.nanoTime() - start > budget;
+					Caves.tickViewer(viewer, v, ex, late);
+					if (v.rehide != null) rehideSome(viewer, v, late ? 4 : REHIDE_PER_TICK);
+				} catch (Throwable t) {
+					problem(t);
+				}
+			}
+		}
+		if (outOfTime) budgetHits++;
+		long took = System.nanoTime() - start;
+		lastTickNanos = took;
+		tickNanos[(int) (tick % tickNanos.length)] = took;
+		if (took > maxNanos) maxNanos = took;
+	}
+
+	/** Chunks sent again per tick per player after spectator ends. */
+	private static final int REHIDE_PER_TICK = 48;
+
+	/**
+	 * Spectator (or the bypass) just ended for this player: hide everything again, for them only.
+	 * Players and mobs are re-checked right away with no hide delay; blocks by sending the chunks again.
+	 */
+	private static void startRehide(ServerPlayer viewer, ViewerState v) {
+		v.pairQueue.clear();
+		for (ViewerState.Pair p : v.pairs.values()) {
+			p.lastSeen = Long.MIN_VALUE / 2;
+			p.checkedAt = Long.MIN_VALUE / 2;
+			p.nextCheck = tick;
+			v.pairQueue.add(p);
+		}
+		// Mobs and players that came into range while they saw everything have no answer yet: ask vanilla to check them
+		// now (it asks us), instead of when the player next moves.
+		ChunkMapAccessor cma = (ChunkMapAccessor) Compat.level(viewer).getChunkSource().chunkMap;
+		for (Object te : new java.util.ArrayList<>(cma.wardenworks$entityMap().values())) {
+			TrackedEntityAccessor t = (TrackedEntityAccessor) te;
+			Entity e = t.wardenworks$entity();
+			if (e != viewer && !v.pairs.containsKey(e.getId())) t.wardenworks$updatePlayer(viewer);
+		}
+		int pcx = viewer.chunkPosition().x, pcz = viewer.chunkPosition().z;
+		LongArrayList keys = new LongArrayList();
+		viewer.getChunkTrackingView().forEach(cp -> keys.add(cp.toLong()));
+		long[] arr = keys.toLongArray();
+		it.unimi.dsi.fastutil.longs.LongArrays.quickSort(arr, (a, b) -> {
+			int da = Math.max(Math.abs(ChunkPos.getX(a) - pcx), Math.abs(ChunkPos.getZ(a) - pcz));
+			int db = Math.max(Math.abs(ChunkPos.getX(b) - pcx), Math.abs(ChunkPos.getZ(b) - pcz));
+			return Integer.compare(da, db);
+		});
+		v.rehide = arr;
+		v.rehideNext = 0;
+		v.rehideFrom = tick + 3; // the cave look is done in a tick or two, then everything goes at once
+		rehides++;
+	}
+
+	private static void rehideSome(ServerPlayer viewer, ViewerState v, int max) {
+		// Let the player's own air fill in first (a tick or two), so it doesn't flash as stone.
+		if (tick < v.rehideFrom && v.caves.busy()) return;
+		long[] keys = v.rehide;
+		ServerLevel level = Compat.level(viewer);
+		net.minecraft.server.level.ChunkTrackingView view = viewer.getChunkTrackingView();
+		int tries = max * 4;
+		while (keys != null && v.rehideNext < keys.length && max > 0 && tries-- > 0) {
+			long key = keys[v.rehideNext++];
+			int x = ChunkPos.getX(key), z = ChunkPos.getZ(key);
+			if (!view.contains(x, z)) continue;
+			LevelChunk c = level.getChunkSource().getChunkNow(x, z);
+			if (c == null) continue;
+			// Only chunks with something to hide are sent again: the rest the player already has right.
+			if (resendChunk(viewer, c, true)) {
+				rehideSent++;
+				max--;
+			} else {
+				rehideSkipped++;
+			}
+		}
+		if (keys == null || v.rehideNext >= keys.length) v.rehide = null;
+	}
+
+	/** Sends the chests etc. that came into view this tick: one packet per section, then their block entities. */
+	private static void flushShown(ServerPlayer viewer, ViewerState v) {
+		if (v.shownBlocks.isEmpty()) return;
+		for (var e : v.shownBlocks.long2ObjectEntrySet()) {
+			var blocks = e.getValue();
+			SectionPos sp = SectionPos.of(e.getLongKey());
+			if (blocks.size() == 1) {
+				short where = blocks.firstShortKey();
+				PacketFilter.sendUnfiltered(viewer, new ClientboundBlockUpdatePacket(sp.relativeToBlockPos(where), blocks.get(where)));
+			} else {
+				short[] where = blocks.keySet().toShortArray();
+				BlockState[] states = blocks.values().toArray(new BlockState[0]);
+				PacketFilter.sendUnfiltered(viewer, Caves.sectionPacket(sp, where, states, where.length));
+			}
+		}
+		v.shownBlocks.clear();
+		// Block entity data only after the blocks, or the client has nowhere to put it.
+		for (Packet<?> p : v.shownExtras) PacketFilter.sendUnfiltered(viewer, p);
+		v.shownExtras.clear();
+	}
+
+	/** Returns true when the tick budget ran out. */
+	private static boolean tickViewer(ServerPlayer viewer, long start, long budget) {
+		ViewerState v = view(viewer);
+		ServerLevel level = Compat.level(viewer);
+		WorldOccluder occ = occluder(level);
+		ChunkMap cm = level.getChunkSource().chunkMap;
+		ChunkMapAccessor cma = (ChunkMapAccessor) cm;
+		boolean exempt = exempt(viewer, v);
+		v.checkJump(viewer.getX(), viewer.getY(), viewer.getZ());
+		int ops = 0;
+
+		// After a teleport or a long move, check hidden blocks near the new spot right away.
+		if (v.blockEpoch != v.epoch) {
+			v.blockEpoch = v.epoch;
+			if (!v.hiddenBlocks.isEmpty()) {
+				for (ViewerState.Hidden h : new java.util.ArrayList<>(v.hiddenBlocks.values())) {
+					BlockPos bp = BlockPos.of(h.pos);
+					if (h.nextCheck > tick && viewer.distanceToSqr(bp.getX() + 0.5, bp.getY() + 0.5, bp.getZ() + 0.5) <= 48 * 48) {
+						v.addBlock(h.pos, h.chunk, tick);
+					}
+				}
+			}
+		}
+
+		// Entities.
+		while (!v.pairQueue.isEmpty()) {
+			ViewerState.Pair p = v.pairQueue.peek();
+			if (p.dead) {
+				v.pairQueue.poll();
+				continue;
+			}
+			if (p.nextCheck > tick) break;
+			if ((++ops & 7) == 0 && System.nanoTime() - start > budget) return true;
+			v.pairQueue.poll();
+			Object te = cma.wardenworks$entityMap().get(p.id);
+			if (te == null) {
+				v.removePair(p);
+				continue;
+			}
+			TrackedEntityAccessor tracked = (TrackedEntityAccessor) te;
+			Entity e = tracked.wardenworks$entity();
+			if (e.isRemoved() || e.level() != level) {
+				v.removePair(p);
+				continue;
+			}
+			double dx = viewer.getX() - e.getX(), dz = viewer.getZ() - e.getZ();
+			double range = Math.min(tracked.wardenworks$effectiveRange(), cma.wardenworks$viewDistance(viewer) * 16) + 16;
+			if (dx * dx + dz * dz > range * range) {
+				v.removePair(p); // out of range, vanilla isn't sending it anyway
+				continue;
+			}
+			boolean before = p.visible;
+			boolean seen = exempt || !Rules.hideableEntity(e, config) || seenCached(viewer, v, p, e, occ);
+			apply(v, p, seen);
+			p.epoch = v.epoch;
+			if (before != p.visible) {
+				flips++;
+				tracked.wardenworks$updatePlayer(viewer);
+				syncGroup(viewer, v, e, p, cma);
+			}
+			long next = entityInterval(viewer.distanceToSqr(e), p.visible);
+			// Out of sight but still shown: come back exactly when the hide delay runs out.
+			if (p.visible && !seen) next = Math.max(1, Math.min(next, p.lastSeen + config.hideDelayTicks - tick));
+			v.schedule(p, tick + next);
+		}
+
+		// Blocks.
+		while (!v.blockQueue.isEmpty()) {
+			ViewerState.Hidden h = v.blockQueue.peek();
+			if (h.dead) {
+				v.blockQueue.poll();
+				continue;
+			}
+			if (h.nextCheck > tick && !exempt) break;
+			if ((++ops & 7) == 0 && System.nanoTime() - start > budget) return true;
+			v.blockQueue.poll();
+			BlockPos pos = BlockPos.of(h.pos);
+			BlockState state = occ.state(pos.getX(), pos.getY(), pos.getZ());
+			if (state == null) {
+				v.removeBlock(h.pos); // chunk gone
+				continue;
+			}
+			if (exempt || !config.hideBlocks || !Rules.hideableBlock(state) || canSeeBlockCached(viewer, v, h, occ, pos, state)) {
+				reveal(viewer, v, occ, pos, state);
+				continue;
+			}
+			h.nextCheck = tick + blockInterval(viewer, pos);
+			v.blockQueue.add(h);
+		}
+		return false;
+	}
+
+	/** Riders and their mount are shown or hidden together. */
+	private static void syncGroup(ServerPlayer viewer, ViewerState v, Entity e, ViewerState.Pair p, ChunkMapAccessor cma) {
+		Entity root = e.getRootVehicle();
+		if (root == e && root.getPassengers().isEmpty()) return;
+		for (Entity m : root.getSelfAndPassengers().toList()) {
+			if (m == e) continue;
+			ViewerState.Pair mp = v.pairs.get(m.getId());
+			if (mp == null || mp.visible == p.visible) continue;
+			mp.lastSeen = p.lastSeen;
+			v.setVisible(mp, p.visible);
+			Object te = cma.wardenworks$entityMap().get(m.getId());
+			if (te != null) ((TrackedEntityAccessor) te).wardenworks$updatePlayer(viewer);
+		}
+	}
+
+	// ---------------------------------------------------------------- blocks
+
+	private static int blockInterval(ServerPlayer viewer, BlockPos pos) {
+		double d = viewer.distanceToSqr(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5);
+		return d <= 16 * 16 ? 2 : d <= 32 * 32 ? 4 : d <= 64 * 64 ? 8 : d <= 128 * 128 ? 16 : 32;
+	}
+
+	/** The other half of a double chest, or null. */
+	private static @Nullable BlockPos otherHalf(BlockPos pos, BlockState state) {
+		if (state.getBlock() instanceof ChestBlock && state.hasProperty(ChestBlock.TYPE)
+				&& state.getValue(ChestBlock.TYPE) != ChestType.SINGLE) {
+			return pos.relative(ChestBlock.getConnectedDirection(state));
+		}
+		return null;
+	}
+
+	private static boolean canSeeBlockCached(ServerPlayer viewer, ViewerState v, ViewerState.Hidden h, WorldOccluder occ, BlockPos pos, BlockState state) {
+		LineOfSight.Origins o = origins(viewer, v, occ);
+		long sig = o.signature();
+		if (h.sig == sig && tick - h.checkedAt < MAX_REUSE && !Changes.changedSince(Compat.level(viewer), h.checkedAt,
+				Math.min(o.min(0), pos.getX()) - 2, Math.min(o.min(2), pos.getZ()) - 2, Math.max(o.max(0), pos.getX() + 1) + 2, Math.max(o.max(2), pos.getZ() + 1) + 2)) {
+			skips++;
+			return false; // a hidden block's last answer was always "can't see it"
+		}
+		boolean r = canSeeBlock(viewer, v, occ, pos, state);
+		h.sig = sig;
+		h.checkedAt = tick;
+		return r;
+	}
+
+	public static boolean canSeeBlock(ServerPlayer viewer, ViewerState v, WorldOccluder occ, BlockPos pos, BlockState state) {
+		checks++;
+		LineOfSight.Origins o = origins(viewer, v, occ);
+		double minX = pos.getX(), minY = pos.getY(), minZ = pos.getZ();
+		double maxX = minX + 1, maxY = minY + 1, maxZ = minZ + 1;
+		BlockPos other = otherHalf(pos, state);
+		if (other != null) {
+			minX = Math.min(minX, other.getX());
+			minZ = Math.min(minZ, other.getZ());
+			maxX = Math.max(maxX, other.getX() + 1);
+			maxZ = Math.max(maxZ, other.getZ() + 1);
+		}
+		double d = LineOfSight.distanceToBox(o.eyeX(), o.eyeY(), o.eyeZ(), minX, minY, minZ, maxX, maxY, maxZ);
+		// Close by, it's shown unless it's completely buried (x-ray shouldn't find stashes in the walls next to you).
+		if (d <= config.blockAlwaysVisibleDistance && (exposed(occ, pos) || (other != null && exposed(occ, other)))) return true;
+		return LineOfSight.canSeeBlockBox(o, occ, minX, minY, minZ, maxX, maxY, maxZ, d <= 16 ? 2 : 0, d <= 32);
+	}
+
+	/** True when at least one side of the block touches something you can see through. */
+	private static boolean exposed(WorldOccluder occ, BlockPos pos) {
+		for (Direction dir : Direction.values()) {
+			if (!occ.occludes(pos.getX() + dir.getStepX(), pos.getY() + dir.getStepY(), pos.getZ() + dir.getStepZ())) return true;
+		}
+		return false;
+	}
+
+	/** What a hidden block is sent as: water if it's underwater, the block around it if it's buried, otherwise air. */
+	public static BlockState fakeFor(WorldOccluder occ, BlockPos pos, BlockState real) {
+		if (real.getFluidState().isSourceOfType(Fluids.WATER)) return Blocks.WATER.defaultBlockState();
+		BlockState[] found = new BlockState[6];
+		int[] counts = new int[6];
+		int kinds = 0, solid = 0;
+		for (Direction dir : Direction.values()) {
+			BlockState n = occ.state(pos.getX() + dir.getStepX(), pos.getY() + dir.getStepY(), pos.getZ() + dir.getStepZ());
+			if (n == null || !Compat.solid(n) || Rules.hideableBlock(n) || n.hasBlockEntity()) continue;
+			solid++;
+			int k = 0;
+			while (k < kinds && found[k] != n) k++;
+			if (k == kinds) found[kinds++] = n;
+			counts[k]++;
+		}
+		if (solid < 4) return Blocks.AIR.defaultBlockState();
+		int best = 0;
+		for (int k = 1; k < kinds; k++) if (counts[k] > counts[best]) best = k;
+		return found[best];
+	}
+
+	/** Sends the real block (and its block entity) to the player. */
+	private static void reveal(ServerPlayer viewer, ViewerState v, WorldOccluder occ, BlockPos pos, BlockState state) {
+		v.removeBlock(pos.asLong());
+		reveals++;
+		// Batched: sent at the end of this tick, one packet per section (see flushShown).
+		v.shownBlocks.computeIfAbsent(SectionPos.asLong(pos), k -> new it.unimi.dsi.fastutil.shorts.Short2ObjectLinkedOpenHashMap<>())
+				.put(SectionPos.sectionRelativePos(pos), state);
+		LevelChunk chunk = occ.chunk(pos.getX() >> 4, pos.getZ() >> 4);
+		if (chunk != null) {
+			BlockEntity be = chunk.getBlockEntity(pos, LevelChunk.EntityCreationType.CHECK);
+			if (be != null) {
+				Packet<?> update = be.getUpdatePacket();
+				if (update != null) v.shownExtras.add(update);
+			}
+		}
+		BlockPos other = otherHalf(pos, state);
+		if (other != null && v.isBlockHidden(other)) {
+			BlockState os = occ.state(other.getX(), other.getY(), other.getZ());
+			if (os != null) reveal(viewer, v, occ, other, os);
+		}
+	}
+
+	/** A chunk is about to be sent: work out which blocks to swap. Null means send it as it is. */
+	public static @Nullable ChunkMask prepareChunk(ServerPlayer viewer, ServerLevel level, LevelChunk chunk) {
+		if (!active()) return null;
+		MinecraftServer s = server;
+		if (s == null || !s.isSameThread()) return null;
+		ViewerState v = view(viewer);
+		long chunkKey = chunk.getPos().toLong();
+		try {
+			v.clearChunk(chunkKey);
+			boolean ex = exempt(viewer, v);
+			long[][] covered = Caves.cover(viewer, v, level, chunk, ex);
+			boolean hide = config.hideBlocks && !ex;
+			if (covered == null && !hide) return null;
+			LevelChunkSection[] sections = chunk.getSections();
+			LevelChunkSection[] out = null;
+			int minSection = Compat.minSection(level);
+			// Hidden caves and ground: sent as fill.
+			if (covered != null) {
+				out = sections.clone();
+				for (int i = 0; i < sections.length; i++) {
+					if (covered[i] != null) out[i] = Caves.coverSection(level, sections[i], covered[i], Caves.fill(level, (minSection + i) << 4));
+				}
+			}
+			// Chests and the like the player can't see: swapped out.
+			LongArrayList hidden = null;
+			if (hide) {
+				WorldOccluder occ = occluder(level);
+				ChunkPos cp = chunk.getPos();
+				BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+				for (int i = 0; i < sections.length; i++) {
+					LevelChunkSection sec = sections[i];
+					if (sec.hasOnlyAir() || !sec.maybeHas(Rules::hideableBlock)) continue;
+					if (covered != null && covered[i] == Bits.FULL) continue;
+					int baseY = (minSection + i) << 4;
+					for (int y = 0; y < 16; y++) {
+						for (int z = 0; z < 16; z++) {
+							for (int x = 0; x < 16; x++) {
+								BlockState st = sec.getBlockState(x, y, z);
+								if (!Rules.hideableBlock(st)) continue;
+								if (covered != null && Bits.get(covered[i], Bits.index(x, y, z))) continue;
+								pos.set(cp.getMinBlockX() + x, baseY + y, cp.getMinBlockZ() + z);
+								if (canSeeBlock(viewer, v, occ, pos, st)) continue;
+								if (out == null) out = sections.clone();
+								if (hidden == null) hidden = new LongArrayList();
+								if (out[i] == sec) out[i] = Compat.copy(sec);
+								out[i].setBlockState(x, y, z, fakeFor(occ, pos, st), false);
+								hidden.add(pos.asLong());
+							}
+						}
+					}
+				}
+			}
+			if (out == null) return null;
+			if (hidden != null) {
+				for (int k = 0; k < hidden.size(); k++) {
+					long p = hidden.getLong(k);
+					v.addBlock(p, chunkKey, tick + blockInterval(viewer, BlockPos.of(p)));
+				}
+			}
+			return new ChunkMask(chunk, out, hidden, covered, minSection);
+		} catch (Throwable t) {
+			problem(t);
+			v.caves.covered.remove(chunkKey);
+			return null;
+		}
+	}
+
+	/** Sends a chunk again, built the same way as a normal send (used when a lot of it gets revealed at once). */
+	static void resendChunk(ServerPlayer viewer, LevelChunk chunk) {
+		resendChunk(viewer, chunk, false);
+	}
+
+	/** With onlyIfHiding, skips the send when nothing in the chunk needs hiding (returns false then). */
+	static boolean resendChunk(ServerPlayer viewer, LevelChunk chunk, boolean onlyIfHiding) {
+		ServerLevel level = Compat.level(viewer);
+		ChunkMask mask = prepareChunk(viewer, level, chunk);
+		if (mask == null && onlyIfHiding) return false;
+		ChunkMask.begin(mask);
+		try {
+			ClientboundLevelChunkWithLightPacket packet = new ClientboundLevelChunkWithLightPacket(chunk, level.getLightEngine(), null, null);
+			viewer.connection.send(packet);
+			countOwn(viewer, packet);
+		} finally {
+			ChunkMask.end();
+		}
+		return true;
+	}
+
+	/** What to send for a cave block being revealed: the real block, unless it's a chest etc. the player can't see yet. */
+	static BlockState revealState(ServerPlayer viewer, ViewerState v, BlockPos pos, BlockState real) {
+		if (!config.hideBlocks || !Rules.hideableBlock(real) || exempt(viewer, v)) return real;
+		WorldOccluder occ = occluder(Compat.level(viewer));
+		if (canSeeBlock(viewer, v, occ, pos, real)) return real;
+		v.addBlock(pos.asLong(), ChunkPos.asLong(pos), tick + blockInterval(viewer, pos));
+		return fakeFor(occ, pos, real);
+	}
+
+	/** Called for block updates. Returns the state to send instead, or null to send the real one. */
+	public static @Nullable BlockState blockUpdate(ServerPlayer viewer, BlockPos pos, BlockState state) {
+		if (!config.hideBlocks) return null;
+		ViewerState v = view(viewer);
+		long key = pos.asLong();
+		WorldOccluder occ = occluder(Compat.level(viewer));
+		if (v.isBlockHidden(key)) {
+			if (Rules.hideableBlock(state)) return fakeFor(occ, pos, state);
+			v.removeBlock(key);
+			return null;
+		}
+		if (!Rules.hideableBlock(state) || exempt(viewer, v)) return null;
+		if (canSeeBlock(viewer, v, occ, pos, state)) return null;
+		v.addBlock(key, ChunkPos.asLong(pos), tick + blockInterval(viewer, pos));
+		return fakeFor(occ, pos, state);
+	}
+
+	// ---------------------------------------------------------------- stats
+
+	public static Map<String, String> stats() {
+		Map<String, String> m = new java.util.LinkedHashMap<>();
+		long sum = 0, worst = 0;
+		for (long t : tickNanos) {
+			sum += t;
+			worst = Math.max(worst, t);
+		}
+		int hiddenE = 0, pairs = 0, hiddenB = 0, players = 0;
+		MinecraftServer s = server;
+		if (s != null) {
+			for (ServerPlayer p : s.getPlayerList().getPlayers()) {
+				ViewerState v = view(p);
+				players++;
+				hiddenE += v.hiddenEntities;
+				pairs += v.pairs.size();
+				hiddenB += v.hiddenBlocks.size();
+			}
+		}
+		m.put("Enabled", !config.enabled ? "no (\"enabled\": false in the config)" : paused ? "off for now (/antiesp on turns it back on)" : "yes");
+		m.put("Players", String.valueOf(players));
+		m.put("Entities hidden", hiddenE + " of " + pairs + " checked pairs");
+		m.put("Blocks hidden", String.valueOf(hiddenB));
+		m.put("Time per tick", String.format(java.util.Locale.ROOT, "%.3f ms avg, %.3f ms worst (last 5 s)",
+				sum / (double) tickNanos.length / 1e6, worst / 1e6));
+		m.put("Worst tick ever", String.format(java.util.Locale.ROOT, "%.3f ms", maxNanos / 1e6));
+		m.put("Checks / skipped / flips / reveals", checks + " / " + skips + " / " + flips + " / " + reveals);
+		m.put("Ticks over budget", String.valueOf(budgetHits));
+		m.put("Left spectator (hidden again)", rehides + " times, " + rehideSent + " chunks re-sent, " + rehideSkipped + " skipped (nothing to hide)");
+		m.put("Packets sent by Anti-ESP itself", ownPackets + " " + ownByKind);
+		if (s != null) m.put("Caves", Caves.summary(s.getPlayerList().getPlayers()));
+		return m;
+	}
+
+	public static Map<String, String> debug(ServerPlayer p) {
+		ViewerState v = view(p);
+		Map<String, String> m = new java.util.LinkedHashMap<>();
+		m.put("Bypass / exempt", v.bypass + " / " + exempt(p, v));
+		m.put("Entities hidden", v.hiddenEntities + " of " + v.pairs.size());
+		m.put("Blocks hidden", String.valueOf(v.hiddenBlocks.size()));
+		StringBuilder names = new StringBuilder();
+		Map<Double, String> near = new java.util.TreeMap<>();
+		for (ViewerState.Pair pair : v.pairs.values()) {
+			if (pair.visible) continue;
+			Entity e = Compat.level(p).getEntity(pair.id);
+			if (e != null) near.put(p.distanceTo(e) + pair.id * 1e-9, e.getName().getString());
+		}
+		int k = 0;
+		for (Map.Entry<Double, String> en : near.entrySet()) {
+			if (k++ == 5) break;
+			if (!names.isEmpty()) names.append(", ");
+			names.append(en.getValue()).append(String.format(java.util.Locale.ROOT, " (%.0fm)", en.getKey()));
+		}
+		m.put("Nearest hidden", names.isEmpty() ? "-" : names.toString());
+		return m;
+	}
+
+	/** One line about why a player does or doesn't get an entity (for tests and debugging). */
+	public static String explain(ServerPlayer viewer, Entity target) {
+		ViewerState v = view(viewer);
+		ViewerState.Pair p = v.pairs.get(target.getId());
+		StringBuilder b = new StringBuilder();
+		b.append(p == null ? "no-state" : (p.visible ? "visible" : "hidden") + " lastSeen=" + (tick - p.lastSeen) + "t-ago next=" + (p.nextCheck - tick)
+				+ " epoch=" + p.epoch + "/" + v.epoch + (p.dead ? " DEAD" : ""));
+		b.append(" exempt=").append(exempt(viewer, v)).append(" always=").append(alwaysShow(viewer, target));
+		b.append(" seenNow=").append(seen(viewer, v, target, occluder(Compat.level(viewer))));
+		ChunkMapAccessor cma = (ChunkMapAccessor) Compat.level(viewer).getChunkSource().chunkMap;
+		Object te = cma.wardenworks$entityMap().get(target.getId());
+		if (te != null) {
+			TrackedEntityAccessor t = (TrackedEntityAccessor) te;
+			b.append(" vanillaSends=").append(t.wardenworks$seenBy().contains(viewer.connection));
+			b.append(" range=").append(Math.min(t.wardenworks$effectiveRange(), cma.wardenworks$viewDistance(viewer) * 16));
+		} else {
+			b.append(" not-tracked");
+		}
+		b.append(String.format(java.util.Locale.ROOT, " dist=%.1f queue=%d", viewer.distanceTo(target), v.pairQueue.size()));
+		return b.toString();
+	}
+
+	/** Lets tests and /antiesp debug read the state without exposing internals. */
+	public static Map<Integer, Boolean> pairsOf(ServerPlayer p) {
+		Map<Integer, Boolean> m = new HashMap<>();
+		for (ViewerState.Pair pair : view(p).pairs.values()) m.put(pair.id, pair.visible);
+		return m;
+	}
+}

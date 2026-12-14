@@ -1,0 +1,101 @@
+plugins {
+	id 'fabric-loom' version "${loom_version}"
+}
+
+base {
+	archivesName = "wardenworks-anti-esp"
+}
+
+version = "${project.version}+mc${project.minecraft_version}"
+
+repositories {
+	mavenCentral()
+}
+
+// The self test (a server that spawns "spy" players and checks every packet they get).
+// It is only used by `./gradlew runSelftest` and never ends up in the released jar.
+sourceSets {
+	selftest {
+		compileClasspath += sourceSets.main.compileClasspath + sourceSets.main.output
+		runtimeClasspath += sourceSets.main.runtimeClasspath + sourceSets.main.output
+	}
+}
+
+loom {
+	mods {
+		"wardenworks_antiesp" {
+			sourceSet sourceSets.main
+		}
+		"wardenworks_antiesp_selftest" {
+			sourceSet sourceSets.selftest
+		}
+	}
+	runs {
+		selftest {
+			server()
+			name "Self test"
+			source sourceSets.selftest
+			runDir "run-selftest"
+			vmArg "-Dwardenworks.selftest=true"
+			programArgs "--nogui"
+		}
+		// Same tests' real-terrain part: a normal world (fixed seed), digging to bedrock, spectator, dying.
+		realworld {
+			server()
+			name "Real world test"
+			source sourceSets.selftest
+			runDir "run-realworld"
+			vmArg "-Dwardenworks.selftest=true"
+			vmArg "-Dwardenworks.selftest.mode=realworld"
+			programArgs "--nogui"
+		}
+		// A normal server with Anti-ESP that keeps running, to see it counted on Discord:
+		//   ./gradlew runStatsServer -PstatsUrl=http://<bot address>:<port>
+		statsServer {
+			server()
+			name "Stats test server"
+			runDir "run-realworld"
+			vmArg "-Dwardenworks.stats.url=${project.findProperty('statsUrl') ?: ''}"
+			programArgs "--nogui"
+		}
+	}
+}
+
+dependencies {
+	minecraft "com.mojang:minecraft:${project.minecraft_version}"
+	mappings loom.officialMojangMappings()
+	modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+	modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
+	// LuckPerms and other permission mods talk to us through this tiny API. It's bundled in the jar.
+	modImplementation include("me.lucko:fabric-permissions-api:${project.permissions_api_version}")
+
+	testImplementation "org.junit.jupiter:junit-jupiter:5.11.4"
+	testRuntimeOnly "org.junit.platform:junit-platform-launcher"
+}
+
+processResources {
+	def version = project.version
+	inputs.property "version", version
+	filesMatching("fabric.mod.json") {
+		expand "version": version
+	}
+}
+
+tasks.withType(JavaCompile).configureEach {
+	it.options.release = 21
+}
+
+test {
+	useJUnitPlatform()
+}
+
+java {
+	sourceCompatibility = JavaVersion.VERSION_21
+	targetCompatibility = JavaVersion.VERSION_21
+}
+
+jar {
+	from("LICENSE") {
+		rename { "${it}_wardenworks-anti-esp" }
+	}
+}

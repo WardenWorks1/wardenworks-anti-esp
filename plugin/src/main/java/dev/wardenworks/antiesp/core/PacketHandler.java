@@ -1,0 +1,331 @@
+package dev.wardenworks.antiesp.core;
+
+import com.github.retrooper.packetevents.event.PacketListenerAbstract;
+import com.github.retrooper.packetevents.event.PacketListenerPriority;
+import com.github.retrooper.packetevents.event.PacketSendEvent;
+import com.github.retrooper.packetevents.netty.buffer.ByteBufHelper;
+import com.github.retrooper.packetevents.protocol.ConnectionState;
+import com.github.retrooper.packetevents.protocol.component.ComponentTypes;
+import com.github.retrooper.packetevents.protocol.entity.data.EntityData;
+import com.github.retrooper.packetevents.protocol.entity.data.EntityDataTypes;
+import com.github.retrooper.packetevents.protocol.item.ItemStack;
+import com.github.retrooper.packetevents.protocol.packettype.PacketType;
+import com.github.retrooper.packetevents.protocol.packettype.PacketTypeCommon;
+import com.github.retrooper.packetevents.protocol.player.Equipment;
+import com.github.retrooper.packetevents.protocol.world.waypoint.AzimuthWaypointInfo;
+import com.github.retrooper.packetevents.protocol.world.waypoint.ChunkWaypointInfo;
+import com.github.retrooper.packetevents.protocol.world.waypoint.TrackedWaypoint;
+import com.github.retrooper.packetevents.protocol.world.waypoint.Vec3iWaypointInfo;
+import com.github.retrooper.packetevents.protocol.world.waypoint.WaypointInfo;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerBlockAction;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerBlockBreakAnimation;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerBlockChange;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerBlockEntityData;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerChunkData;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerDestroyEntities;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerEffect;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerEntityEquipment;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerEntityMetadata;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerMultiBlockChange;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerPlayerInfoRemove;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerSoundEffect;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerSpawnEntity;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerUnloadChunk;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerUpdateLight;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerWaypoint;
+import io.github.retrooper.packetevents.util.SpigotConversionUtil;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Set;
+import java.util.UUID;
+import org.bukkit.entity.EntityType;
+
+/**
+ * The network side. Runs on Netty threads, never takes AntiEsp.LOCK.
+ *
+ * Block packets are held (cancelled and queued for the player's next tick, in order). Entity packets are dropped for
+ * entities the player mustn't have, and a hideable entity's first spawn is held until the tick has decided.
+ */
+public final class PacketHandler extends PacketListenerAbstract {
+	private static final Set<PacketTypeCommon> HELD = Set.of(
+			PacketType.Play.Server.CHUNK_DATA, PacketType.Play.Server.UNLOAD_CHUNK, PacketType.Play.Server.BLOCK_CHANGE,
+			PacketType.Play.Server.MULTI_BLOCK_CHANGE, PacketType.Play.Server.BLOCK_ENTITY_DATA, PacketType.Play.Server.UPDATE_LIGHT,
+			PacketType.Play.Server.SOUND_EFFECT, PacketType.Play.Server.BLOCK_ACTION, PacketType.Play.Server.EFFECT,
+			PacketType.Play.Server.BLOCK_BREAK_ANIMATION);
+
+	/** Packets whose first field is the entity id (a VarInt). */
+	private static final Set<PacketTypeCommon> BY_ID = Set.of(
+			PacketType.Play.Server.ENTITY_RELATIVE_MOVE, PacketType.Play.Server.ENTITY_RELATIVE_MOVE_AND_ROTATION,
+			PacketType.Play.Server.ENTITY_ROTATION, PacketType.Play.Server.ENTITY_TELEPORT, PacketType.Play.Server.ENTITY_POSITION_SYNC,
+			PacketType.Play.Server.ENTITY_HEAD_LOOK, PacketType.Play.Server.ENTITY_VELOCITY, PacketType.Play.Server.ENTITY_METADATA,
+			PacketType.Play.Server.ENTITY_EQUIPMENT, PacketType.Play.Server.ENTITY_EFFECT, PacketType.Play.Server.REMOVE_ENTITY_EFFECT,
+			PacketType.Play.Server.UPDATE_ATTRIBUTES, PacketType.Play.Server.ENTITY_ANIMATION, PacketType.Play.Server.HURT_ANIMATION,
+			PacketType.Play.Server.DAMAGE_EVENT, PacketType.Play.Server.SET_PASSENGERS, PacketType.Play.Server.COLLECT_ITEM,
+			PacketType.Play.Server.MOVE_MINECART);
+
+	public PacketHandler() {
+		super(PacketListenerPriority.HIGH);
+	}
+
+	@Override
+	public void onPacketSend(PacketSendEvent event) {
+		if (event.isCancelled() || event.getConnectionState() != ConnectionState.PLAY || !AntiEsp.started) return;
+		UUID id = event.getUser().getUUID();
+		if (id == null) return;
+		PacketTypeCommon type = event.getPacketType();
+		try {
+			if (type == PacketType.Play.Server.JOIN_GAME || type == PacketType.Play.Server.RESPAWN
+					|| type == PacketType.Play.Server.CONFIGURATION_START) {
+				Viewer v = AntiEsp.viewer(id);
+				v.user = event.getUser();
+				v.net.clear();
+				v.blocked.clear();
+				v.playerIds.clear();
+				v.retrack.clear();
+				v.shownUuids.clear();
+				v.queue.add(Viewer.RESET);
+				return;
+			}
+			Viewer v = AntiEsp.existing(id);
+			if (v == null) return;
+			if (HELD.contains(type)) {
+				hold(event, v, type);
+			} else if (type == PacketType.Play.Server.SPAWN_ENTITY) {
+				spawn(event, v);
+			} else if (type == PacketType.Play.Server.DESTROY_ENTITIES) {
+				destroy(event, v);
+			} else if (type == PacketType.Play.Server.PLAYER_INFO_REMOVE) {
+				infoRemove(event, v);
+			} else if (type == PacketType.Play.Server.WAYPOINT) {
+				if (AntiEsp.locatorBar) waypoint(event, v);
+			} else if (BY_ID.contains(type)) {
+				byId(event, v, type);
+			} else if (type == PacketType.Play.Server.ENTITY_STATUS || type == PacketType.Play.Server.ATTACH_ENTITY) {
+				if (!v.blocked.isEmpty()) {
+					int eid = peekInt(event);
+					if (v.blocked.contains(eid)) event.setCancelled(true);
+				}
+			}
+		} catch (Throwable t) {
+			AntiEsp.problem(t); // fail-open: the packet goes out as it is
+		}
+	}
+
+	private static void hold(PacketSendEvent event, Viewer v, PacketTypeCommon type) {
+		Object w;
+		if (type == PacketType.Play.Server.CHUNK_DATA) w = new WrapperPlayServerChunkData(event);
+		else if (type == PacketType.Play.Server.UNLOAD_CHUNK) w = new WrapperPlayServerUnloadChunk(event);
+		else if (type == PacketType.Play.Server.BLOCK_CHANGE) w = new WrapperPlayServerBlockChange(event);
+		else if (type == PacketType.Play.Server.MULTI_BLOCK_CHANGE) w = new WrapperPlayServerMultiBlockChange(event);
+		else if (type == PacketType.Play.Server.BLOCK_ENTITY_DATA) w = new WrapperPlayServerBlockEntityData(event);
+		else if (type == PacketType.Play.Server.UPDATE_LIGHT) w = new WrapperPlayServerUpdateLight(event);
+		else if (type == PacketType.Play.Server.SOUND_EFFECT) w = new WrapperPlayServerSoundEffect(event);
+		else if (type == PacketType.Play.Server.BLOCK_ACTION) w = new WrapperPlayServerBlockAction(event);
+		else if (type == PacketType.Play.Server.EFFECT) w = new WrapperPlayServerEffect(event);
+		else w = new WrapperPlayServerBlockBreakAnimation(event);
+		event.setCancelled(true);
+		v.queue.add(w);
+	}
+
+	private static void spawn(PacketSendEvent event, Viewer v) {
+		WrapperPlayServerSpawnEntity w = new WrapperPlayServerSpawnEntity(event);
+		int eid = w.getEntityId();
+		EntityType bt;
+		try {
+			bt = SpigotConversionUtil.toBukkitEntityType(w.getEntityType());
+		} catch (Throwable t) {
+			bt = null;
+		}
+		if (bt == EntityType.PLAYER) v.playerIds.add(eid);
+		if (eid == v.selfId || !Rules.hideableType(bt)) return;
+		UUID uuid = w.getUUID().orElse(null);
+		if (v.exemptNow || !AntiEsp.config.enabled || AntiEsp.paused) {
+			setState(v, eid, Viewer.VISIBLE);
+			v.queue.add(new Viewer.Request(eid, uuid, true));
+			return;
+		}
+		Byte state = v.net.get(eid);
+		if (state != null && state == Viewer.VISIBLE) return; // shown on purpose
+		event.setCancelled(true);
+		setState(v, eid, Viewer.PENDING);
+		v.queue.add(new Viewer.Request(eid, uuid, false));
+	}
+
+	static void setState(Viewer v, int eid, byte state) {
+		v.net.put(eid, state);
+		if (state == Viewer.VISIBLE) v.blocked.remove(eid);
+		else v.blocked.add(eid);
+	}
+
+	private static void destroy(PacketSendEvent event, Viewer v) {
+		WrapperPlayServerDestroyEntities w = new WrapperPlayServerDestroyEntities(event);
+		int[] ids = w.getEntityIds();
+		long now = System.currentTimeMillis();
+		int[] keep = new int[ids.length], gone = new int[ids.length];
+		int k = 0, g = 0;
+		for (int eid : ids) {
+			Long until = v.retrack.get(eid);
+			if (until != null) {
+				v.retrack.remove(eid);
+				if (until >= now) continue; // our own resend: the client never had it
+			}
+			Byte state = v.net.get(eid);
+			keep[k++] = eid;
+			if (state != null && state == Viewer.HIDDEN) continue; // our own hide: the tick still follows it
+			v.net.remove(eid);
+			v.blocked.remove(eid);
+			v.playerIds.remove(eid);
+			gone[g++] = eid;
+		}
+		if (g > 0) v.queue.add(new Viewer.Destroyed(java.util.Arrays.copyOf(gone, g)));
+		if (k == ids.length) return;
+		if (k == 0) {
+			event.setCancelled(true);
+		} else {
+			w.setEntityIds(java.util.Arrays.copyOf(keep, k));
+			event.markForReEncode(true);
+		}
+	}
+
+	/** Hiding a player through Bukkit also takes them off the tab list: that part is dropped. */
+	private static void infoRemove(PacketSendEvent event, Viewer v) {
+		if (v.retrackInfo.isEmpty()) return;
+		WrapperPlayServerPlayerInfoRemove w = new WrapperPlayServerPlayerInfoRemove(event);
+		long now = System.currentTimeMillis();
+		List<UUID> keep = new ArrayList<>();
+		boolean changed = false;
+		for (UUID u : w.getProfileIds()) {
+			Long until = v.retrackInfo.remove(u);
+			if (until != null && until >= now) {
+				changed = true;
+				continue;
+			}
+			keep.add(u);
+		}
+		if (!changed) return;
+		if (keep.isEmpty()) {
+			event.setCancelled(true);
+		} else {
+			w.setProfileIds(keep);
+			event.markForReEncode(true);
+		}
+	}
+
+	/** Locator bar: a player we don't know to be in sight only shows as a direction. */
+	private static void waypoint(PacketSendEvent event, Viewer v) {
+		if (!AntiEsp.config.protectLocatorBar || !AntiEsp.config.hide.players || v.exemptNow || AntiEsp.paused) return;
+		WrapperPlayServerWaypoint w = new WrapperPlayServerWaypoint(event);
+		TrackedWaypoint wp = w.getWaypoint();
+		if (wp == null || wp.getIdentifier() == null || !wp.getIdentifier().isLeft()) return;
+		UUID target = wp.getIdentifier().getLeft();
+		if (target == null || v.shownUuids.contains(target)) return;
+		WaypointInfo info = wp.getInfo();
+		double tx, tz;
+		if (info instanceof Vec3iWaypointInfo vi) {
+			tx = vi.getPosition().getX() + 0.5;
+			tz = vi.getPosition().getZ() + 0.5;
+		} else if (info instanceof ChunkWaypointInfo ci) {
+			tx = (ci.getChunkX() << 4) + 8;
+			tz = (ci.getChunkZ() << 4) + 8;
+		} else {
+			return; // already direction only (or nothing)
+		}
+		float angle = (float) Math.atan2(tz - v.eyeZ, tx - v.eyeX);
+		w.setWaypoint(new TrackedWaypoint(wp.getIdentifier(), wp.getIcon(), new AzimuthWaypointInfo(angle)));
+		event.markForReEncode(true);
+	}
+
+	private static void byId(PacketSendEvent event, Viewer v, PacketTypeCommon type) {
+		if (!v.blocked.isEmpty()) {
+			int eid = peekVarInt(event);
+			if (v.blocked.contains(eid)) {
+				event.setCancelled(true);
+				return;
+			}
+		}
+		if (type == PacketType.Play.Server.ENTITY_METADATA) health(event, v);
+		else if (type == PacketType.Play.Server.ENTITY_EQUIPMENT) equipment(event, v);
+	}
+
+	private static int peekVarInt(PacketSendEvent event) {
+		Object buf = event.getByteBuf();
+		int at = ByteBufHelper.readerIndex(buf);
+		try {
+			return ByteBufHelper.readVarInt(buf);
+		} finally {
+			ByteBufHelper.readerIndex(buf, at);
+		}
+	}
+
+	private static int peekInt(PacketSendEvent event) {
+		Object buf = event.getByteBuf();
+		int at = ByteBufHelper.readerIndex(buf);
+		try {
+			return ByteBufHelper.readInt(buf);
+		} finally {
+			ByteBufHelper.readerIndex(buf, at);
+		}
+	}
+
+	/** Other players' health is sent as full, and absorption as none. */
+	private static void health(PacketSendEvent event, Viewer v) {
+		if (!AntiEsp.config.spoofHealth || v.exemptNow || v.playerIds.isEmpty()) return;
+		int eid = peekVarInt(event);
+		if (eid == v.selfId || !v.playerIds.contains(eid)) return;
+		WrapperPlayServerEntityMetadata w = new WrapperPlayServerEntityMetadata(event);
+		boolean changed = false;
+		for (EntityData<?> d : w.getEntityMetadata()) {
+			if (d.getType() != EntityDataTypes.FLOAT || !(d.getValue() instanceof Float f)) continue;
+			if (d.getIndex() == 9 && f > 0) {
+				// Health. Index 9 on every 1.21 version.
+				Float max = AntiEsp.MAX_HEALTH.get(eid);
+				@SuppressWarnings("unchecked")
+				EntityData<Float> fd = (EntityData<Float>) d;
+				fd.setValue(max == null ? 20.0F : max);
+				changed = true;
+			} else if (d.getIndex() >= 15) {
+				// Absorption: the only float a player has past the living entity part (its index moved in 1.21.9).
+				@SuppressWarnings("unchecked")
+				EntityData<Float> fd = (EntityData<Float>) d;
+				fd.setValue(0.0F);
+				changed = true;
+			}
+		}
+		if (changed) event.markForReEncode(true);
+	}
+
+	/** Other entities' gear is sent without durability, enchantments (glint kept) or stack size. */
+	private static void equipment(PacketSendEvent event, Viewer v) {
+		if (!AntiEsp.config.stripEquipment || v.exemptNow) return;
+		int eid = peekVarInt(event);
+		if (eid == v.selfId) return;
+		WrapperPlayServerEntityEquipment w = new WrapperPlayServerEntityEquipment(event);
+		boolean changed = false;
+		for (Equipment eq : w.getEquipment()) {
+			ItemStack s = eq.getItem();
+			if (s == null || s.isEmpty()) continue;
+			ItemStack c = clean(s);
+			if (c != s) {
+				eq.setItem(c);
+				changed = true;
+			}
+		}
+		if (changed) event.markForReEncode(true);
+	}
+
+	static ItemStack clean(ItemStack s) {
+		boolean stacked = s.getAmount() > 1;
+		boolean damaged = s.hasComponent(ComponentTypes.DAMAGE) && s.getComponentOr(ComponentTypes.DAMAGE, 0) > 0;
+		boolean enchanted = s.hasComponent(ComponentTypes.ENCHANTMENTS)
+				&& s.getComponent(ComponentTypes.ENCHANTMENTS).map(e -> !e.isEmpty()).orElse(false);
+		if (!stacked && !damaged && !enchanted) return s;
+		ItemStack c = s.copy();
+		if (stacked) c.setAmount(1);
+		if (damaged) c.setDamageValue(0);
+		if (enchanted) {
+			c.unsetComponent(ComponentTypes.ENCHANTMENTS);
+			if (!c.hasComponent(ComponentTypes.ENCHANTMENT_GLINT_OVERRIDE)) c.setComponent(ComponentTypes.ENCHANTMENT_GLINT_OVERRIDE, true);
+		}
+		return c;
+	}
+}

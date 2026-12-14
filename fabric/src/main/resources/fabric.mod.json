@@ -1,0 +1,19 @@
+{
+	"schemaVersion": 1,
+	"id": "wardenworks_antiesp",
+	"version": "${version}",
+	"name": "WardenWorks Anti-ESP",
+	"description": "Server-side anti-ESP: players only receive what they could actually see.",
+	"authors": ["WardenWorks"],
+	"license": "MIT",
+	"icon": "assets/wardenworks_antiesp/icon.png",
+	"environment": "*",
+	"entrypoints": { "main": ["dev.wardenworks.antiesp.WardenAntiEsp"] },
+	"mixins": ["wardenworks_antiesp.mixins.json"],
+	"depends": {
+		"fabricloader": ">=0.20.1",
+		"minecraft": "~1.21.11",
+		"java": ">=21",
+		"fabric-api": "*"
+	}
+}

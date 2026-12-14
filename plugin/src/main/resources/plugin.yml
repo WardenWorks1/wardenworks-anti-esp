@@ -1,0 +1,19 @@
+name: WardenWorksAntiESP
+version: '${version}'
+main: dev.wardenworks.antiesp.AntiEspPlugin
+api-version: '1.21'
+folia-supported: true
+description: Only sends players the entities, chests and caves they can actually see.
+authors: [WardenWorks]
+commands:
+  antiesp:
+    description: Anti-ESP status, reload, on/off and debug.
+    usage: /antiesp [status|reload|on|off|debug <player>]
+    permission: wardenworks.antiesp.admin
+permissions:
+  wardenworks.antiesp.admin:
+    description: Use /antiesp.
+    default: op
+  wardenworks.antiesp.bypass:
+    description: See everything (nothing is hidden from you).
+    default: false

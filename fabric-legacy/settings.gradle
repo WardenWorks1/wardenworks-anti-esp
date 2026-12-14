@@ -1,0 +1,27 @@
+pluginManagement {
+	repositories {
+		maven {
+			name = 'Fabric'
+			url = 'https://maven.fabricmc.net/'
+		}
+		mavenCentral()
+		gradlePluginPortal()
+	}
+}
+
+rootProject.name = 'wardenworks-anti-esp-fabric-legacy'
+
+// One subproject per version group. They all build from the same src/ folder (see Preprocess in build.gradle).
+// `-Pmc=1.21.4` (or a comma list) only sets up those groups, which is a lot faster than all six.
+def groups = ['1.21.1', '1.21.3', '1.21.4', '1.21.5', '1.21.8', '1.21.10']
+def only = providers.gradleProperty('mc').orNull
+if (only != null) {
+	def wanted = only.split(',').collect { it.trim() }
+	def unknown = wanted - groups
+	if (!unknown.isEmpty()) throw new GradleException("Unknown version group(s) ${unknown}, pick from ${groups}")
+	groups = wanted
+}
+groups.each { v ->
+	include(":$v")
+	project(":$v").projectDir = file("versions/$v")
+}

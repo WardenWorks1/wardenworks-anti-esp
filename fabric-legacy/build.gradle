@@ -1,0 +1,338 @@
+import groovy.io.FileType
+import net.fabricmc.loom.task.RemapJarTask
+import net.fabricmc.loom.task.prod.ServerProductionRunTask
+
+plugins {
+	id 'fabric-loom' version "${loom_version}" apply false
+}
+
+/*
+ * One source tree (src/) for every version group. Lines that only fit some versions are wrapped like this:
+ *
+ *   //#if MC >= 1.21.2
+ *   int min = level.getMinY();
+ *   //#else
+ *   int min = level.getMinBuildHeight();
+ *   //#endif
+ *
+ * Conditions: MC <op> <version>, ops >= > <= < == !=, joined with && or ||. //#elif works too, and they nest.
+ * Each group copies src/ to build/pre/ with the other branches blanked out (line numbers stay the same), then builds that.
+ */
+class Pre {
+	static int cmp(String a, String b) {
+		def x = a.tokenize('.').collect { it as int }, y = b.tokenize('.').collect { it as int }
+		for (int i = 0; i < Math.max(x.size(), y.size()); i++) {
+			int p = i < x.size() ? x[i] : 0, q = i < y.size() ? y[i] : 0
+			if (p != q) return p <=> q
+		}
+		return 0
+	}
+
+	static boolean test(String cond, String mc, String where) {
+		return cond.split(/\|\|/).any { part ->
+			part.split('&&').every { atom ->
+				def m = atom.trim() =~ /^MC\s*(>=|<=|==|!=|>|<)\s*([0-9.]+)$/
+				if (!m.matches()) throw new GradleException("$where: can't read condition '$atom'")
+				int c = cmp(mc, m.group(2))
+				switch (m.group(1)) {
+					case '>=': return c >= 0
+					case '<=': return c <= 0
+					case '>': return c > 0
+					case '<': return c < 0
+					case '==': return c == 0
+					default: return c != 0
+				}
+			}
+		}
+	}
+
+	static String process(String text, String mc, String file) {
+		// Each open //#if: [this branch on, some branch already taken, the block around it on]
+		def stack = []
+		def out = new StringBuilder()
+		int n = 0
+		boolean on = true
+		text.split('\n', -1).eachWithIndex { String line, int i ->
+			String t = line.trim()
+			String where = "$file:${i + 1}"
+			boolean directive = true
+			if (t.startsWith('//#if ')) {
+				boolean r = on && test(t.substring(6), mc, where)
+				stack.push([r, r, on])
+				on = r
+			} else if (t.startsWith('//#elif ')) {
+				if (stack.isEmpty()) throw new GradleException("$where: //#elif without //#if")
+				def top = stack.pop()
+				boolean r = top[2] && !top[1] && test(t.substring(8), mc, where)
+				stack.push([r, top[1] || r, top[2]])
+				on = r
+			} else if (t == '//#else') {
+				if (stack.isEmpty()) throw new GradleException("$where: //#else without //#if")
+				def top = stack.pop()
+				boolean r = top[2] && !top[1]
+				stack.push([r, true, top[2]])
+				on = r
+			} else if (t == '//#endif') {
+				if (stack.isEmpty()) throw new GradleException("$where: //#endif without //#if")
+				on = stack.pop()[2]
+			} else {
+				directive = false
+			}
+			if (n++ > 0) out.append('\n')
+			if (!directive && on) out.append(line)
+		}
+		if (!stack.isEmpty()) throw new GradleException("$file: //#if without //#endif")
+		return out.toString()
+	}
+}
+
+abstract class Preprocess extends DefaultTask {
+	@InputDirectory
+	@PathSensitive(PathSensitivity.RELATIVE)
+	abstract DirectoryProperty getSource()
+
+	@Input
+	abstract Property<String> getMc()
+
+	@OutputDirectory
+	abstract DirectoryProperty getTarget()
+
+	@TaskAction
+	void run() {
+		File src = source.get().asFile
+		File out = target.get().asFile
+		out.deleteDir()
+		out.mkdirs()
+		src.eachFileRecurse(FileType.FILES) { File f ->
+			String rel = src.toPath().relativize(f.toPath()).toString()
+			File dest = new File(out, rel)
+			dest.parentFile.mkdirs()
+			if (f.name.endsWith('.java') || f.name.endsWith('.json')) {
+				dest.setText(Pre.process(f.getText('UTF-8'), mc.get(), rel), 'UTF-8')
+			} else {
+				java.nio.file.Files.copy(f.toPath(), dest.toPath())
+			}
+		}
+	}
+}
+
+// Writes server.properties and eula.txt for a self test run, and clears what the last run left behind.
+def prepRunDir(File dir, String mode, int port) {
+	dir.mkdirs()
+	['world', 'config', 'selftest-report.txt', 'viz'].each { new File(dir, it).with { it.isDirectory() ? it.deleteDir() : it.delete() } }
+	new File(dir, 'eula.txt').text = 'eula=true\n'
+	boolean arena = mode == 'arena'
+	new File(dir, 'server.properties').text = """\
+difficulty=easy
+gamemode=survival
+generate-structures=${!arena}
+level-name=world
+level-seed=${arena ? '' : 'wardenworks-realworld'}
+level-type=${arena ? 'minecraft\\:flat' : 'minecraft\\:normal'}
+online-mode=false
+server-port=$port
+query.port=$port
+enable-query=false
+enable-rcon=false
+management-server-port=0
+simulation-distance=6
+spawn-protection=0
+view-distance=8
+"""
+}
+
+subprojects {
+	apply plugin: 'fabric-loom'
+
+	def mcVersion = project.minecraft_version as String
+	def javaRelease = project.java_release as int
+	group = rootProject.maven_group
+	version = "${rootProject.mod_version}+mc${project.mc_label}"
+	base.archivesName = 'wardenworks-anti-esp'
+
+	repositories {
+		mavenCentral()
+	}
+
+	def preMain = tasks.register('preprocessMain', Preprocess) {
+		source = rootProject.file('src/main')
+		mc = mcVersion
+		target = layout.buildDirectory.dir('pre/main')
+	}
+	def preSelftest = tasks.register('preprocessSelftest', Preprocess) {
+		source = rootProject.file('src/selftest')
+		mc = mcVersion
+		target = layout.buildDirectory.dir('pre/selftest')
+	}
+	def preTest = tasks.register('preprocessTest', Preprocess) {
+		source = rootProject.file('src/test')
+		mc = mcVersion
+		target = layout.buildDirectory.dir('pre/test')
+	}
+
+	sourceSets {
+		main {
+			java.srcDirs = [preMain.map { it.target.dir('java') }]
+			resources.srcDirs = [preMain.map { it.target.dir('resources') }]
+		}
+		// The self test (a server that spawns "spy" players and checks every packet they get). Never in the released jar.
+		selftest {
+			java.srcDirs = [preSelftest.map { it.target.dir('java') }]
+			resources.srcDirs = [preSelftest.map { it.target.dir('resources') }]
+			compileClasspath += sourceSets.main.compileClasspath + sourceSets.main.output
+			runtimeClasspath += sourceSets.main.runtimeClasspath + sourceSets.main.output
+		}
+		test {
+			java.srcDirs = [preTest.map { it.target.dir('java') }]
+		}
+	}
+
+	loom {
+		// Mixins are remapped straight in the jar (works the same for the main and the self test jar).
+		mixin.useLegacyMixinAp = false
+		mods {
+			"wardenworks_antiesp" {
+				sourceSet sourceSets.main
+			}
+			"wardenworks_antiesp_selftest" {
+				sourceSet sourceSets.selftest
+			}
+		}
+		runs {
+			// Dev runs, handy for debugging (Mojang names in stack traces). The prod* tasks below test the real jar.
+			selftest {
+				server()
+				name "Self test"
+				source sourceSets.selftest
+				runDir "run-arena"
+				vmArg "-Xmx2G"
+				vmArg "-Dwardenworks.selftest=true"
+				programArgs "--nogui"
+			}
+			realworld {
+				server()
+				name "Real world test"
+				source sourceSets.selftest
+				runDir "run-realworld"
+				vmArg "-Xmx2G"
+				vmArg "-Dwardenworks.selftest=true"
+				vmArg "-Dwardenworks.selftest.mode=realworld"
+				programArgs "--nogui"
+			}
+		}
+	}
+
+	dependencies {
+		minecraft "com.mojang:minecraft:${mcVersion}"
+		mappings loom.officialMojangMappings()
+		modImplementation "net.fabricmc:fabric-loader:${rootProject.loader_version}"
+		modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
+		// LuckPerms and other permission mods talk to us through this tiny API. It's bundled in the jar.
+		modImplementation include("me.lucko:fabric-permissions-api:${project.permissions_api_version}")
+		compileOnly "org.jspecify:jspecify:1.0.0"
+		selftestCompileOnly "org.jspecify:jspecify:1.0.0"
+
+		testImplementation "org.junit.jupiter:junit-jupiter:5.11.4"
+		testRuntimeOnly "org.junit.platform:junit-platform-launcher"
+	}
+
+	processResources {
+		def props = [
+				version   : project.version,
+				mc_dep    : project.mc_dep,
+				java_dep  : ">=${javaRelease}",
+				loader_dep: project.loader_dep,
+		]
+		inputs.properties props
+		filesMatching("fabric.mod.json") {
+			expand props
+		}
+	}
+
+	tasks.withType(JavaCompile).configureEach {
+		it.options.release = javaRelease
+		it.options.encoding = 'UTF-8'
+	}
+
+	java {
+		sourceCompatibility = JavaVersion.toVersion(javaRelease)
+		targetCompatibility = JavaVersion.toVersion(javaRelease)
+	}
+
+	test {
+		useJUnitPlatform()
+	}
+
+	jar {
+		from(rootProject.file("LICENSE")) {
+			rename { "${it}_wardenworks-anti-esp" }
+		}
+	}
+
+	// The self test as its own mod jar, so it can run next to the real jar on a real server.
+	def selftestJar = tasks.register('selftestJar', Jar) {
+		from sourceSets.selftest.output
+		archiveClassifier = 'selftest-dev'
+		destinationDirectory = layout.buildDirectory.dir('devlibs')
+	}
+	def remapSelftestJar = tasks.register('remapSelftestJar', RemapJarTask) {
+		inputFile = selftestJar.flatMap { it.archiveFile }
+		archiveClassifier = 'selftest'
+		destinationDirectory = layout.buildDirectory.dir('selftest-libs')
+		classpath.from(sourceSets.main.output)
+	}
+
+	// prodArena_<v> / prodRealworld_<v>: the built jar on a real Fabric server of Minecraft <v> (each version in the
+	// group's range), with that version's Fabric API. The report is copied to reports/<v>-<mode>.txt.
+	def arenaPort = project.arena_port as int
+	def realworldPort = project.realworld_port as int
+	def testVersions = (project.test_versions as String).tokenize(',')
+	def all = []
+	testVersions.each { String tv ->
+		def key = tv.replace('.', '_')
+		def api = configurations.create("prodApi_$key") { transitive = false }
+		dependencies.add(api.name, "net.fabricmc.fabric-api:fabric-api:${project.property('fabric_api_' + key)}")
+		def dir = file("run-prod/$tv")
+		[arena: arenaPort, realworld: realworldPort].each { String mode, int port ->
+			def name = "prod${mode.capitalize()}_$key"
+			def report = file("reports/$tv-${mode}.txt")
+			tasks.register(name, ServerProductionRunTask) {
+				group = 'selftest'
+				description = "Self test ($mode) on a real Fabric $tv server"
+				dependsOn tasks.named('remapJar'), remapSelftestJar
+				minecraftVersion = tv
+				loaderVersion = rootProject.loader_version
+				mods.from(tasks.named('remapJar').flatMap { it.archiveFile }, remapSelftestJar.flatMap { it.archiveFile }, api)
+				jvmArgs.addAll('-Xmx2G', '-Dwardenworks.selftest=true')
+				if (mode == 'realworld') jvmArgs.add('-Dwardenworks.selftest.mode=realworld')
+				runDir = dir
+				doFirst {
+					prepRunDir(dir, mode, port)
+					report.delete()
+				}
+				doLast {
+					File r = new File(dir, 'selftest-report.txt')
+					report.parentFile.mkdirs()
+					if (r.exists()) {
+						report.text = r.text
+						println(r.readLines().findAll { it.startsWith('RESULT') || it.contains('passed') }.take(3).join('\n'))
+					} else {
+						println("No selftest-report.txt in $dir")
+					}
+				}
+			}
+			all << name
+		}
+	}
+	tasks.register('prodTestAll') {
+		group = 'selftest'
+		description = 'Every prod self test of this group, one after the other.'
+		def names = all.collect { it }
+		dependsOn names
+		for (int i = 1; i < names.size(); i++) tasks.named(names[i]) { mustRunAfter names[i - 1] }
+	}
+
+	// Dev runs start clean too.
+	tasks.matching { it.name == 'runSelftest' }.configureEach { doFirst { prepRunDir(file('run-arena'), 'arena', arenaPort) } }
+	tasks.matching { it.name == 'runRealworld' }.configureEach { doFirst { prepRunDir(file('run-realworld'), 'realworld', realworldPort) } }
+}
