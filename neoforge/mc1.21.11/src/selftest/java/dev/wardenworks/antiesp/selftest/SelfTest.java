@@ -225,6 +225,7 @@ public final class SelfTest {
 						case "caves" -> caves();
 						case "deepCaves" -> deepCaves();
 						case "fuzzBlocks" -> fuzzBlocks();
+						case "lava" -> lava();
 						default -> note("unknown part " + part);
 					}
 				}
@@ -492,6 +493,7 @@ public final class SelfTest {
 
 			caves();
 			deepCaves();
+			lava();
 			fuzzEntities();
 			fuzzBlocks();
 			performance();
@@ -1885,6 +1887,93 @@ public final class SelfTest {
 			java.util.Set<BlockPos> sight = inSight(s.player.getEyePosition(), CLOSE);
 			sight.removeAll(broken);
 			return wrong(s, sight, ex);
+		}
+
+		/** Lava: swimming in a lava lake deep in the rock, and mining down into it from the cave above it. */
+		void lava() {
+			BlockPos base = at(400, 0, 400);
+			BlockPos goldInLava = base.offset(12, 6, 15), floorOre = base.offset(12, 4, 12), wallOre = base.offset(9, 6, 12),
+					farOre = base.offset(12, 6, 23), oreInLava = base.offset(18, 7, 18);
+			Spy[] sw = new Spy[1], up = new Spy[1];
+			then(() -> {
+				for (int cx = (base.getX() - 16) >> 4; cx <= (base.getX() + 48) >> 4; cx++) {
+					for (int cz = (base.getZ() - 16) >> 4; cz <= (base.getZ() + 48) >> 4; cz++) level.getChunk(cx, cz);
+				}
+				// A sealed block of stone (30 x 20 x 30): a lava lake 10 x 4 x 10 inside, a cave on top of it with a stone ledge around.
+				quickFill(base, base.offset(29, 19, 29), Blocks.STONE.defaultBlockState());
+				quickFill(base.offset(10, 5, 10), base.offset(19, 8, 19), Blocks.LAVA.defaultBlockState());
+				quickFill(base.offset(8, 9, 8), base.offset(21, 11, 21), Blocks.AIR.defaultBlockState());
+				for (BlockPos p : List.of(floorOre, wallOre, farOre, oreInLava)) level.setBlock(p, Blocks.DIAMOND_ORE.defaultBlockState(), Block.UPDATE_CLIENTS);
+				level.setBlock(goldInLava, Blocks.GOLD_ORE.defaultBlockState(), Block.UPDATE_CLIENTS);
+			});
+			sleep(5);
+			then(() -> {
+				sw[0] = spy("LavaSwimmer", base.offset(12, 6, 12), 0);
+				up[0] = spy("LavaMiner", base.offset(20, 9, 20), 0); // on the ledge at the lake's corner
+				for (Spy s : List.of(sw[0], up[0])) {
+					s.player.getAbilities().invulnerable = true;
+					s.player.onUpdateAbilities();
+				}
+			});
+			// Wait for their chunks to arrive (a check before that would pass on nothing).
+			steps.add(age -> age > 100 || (sw[0].clientBlock(base.offset(12, 6, 12)) != null && up[0].clientBlock(base.offset(20, 9, 20)) != null));
+			waitFor("In lava: the lava and blocks you can reach around you are real (not stone)", 0, 10, () ->
+					wrong(sw[0], ball(sw[0].player.getEyePosition(), 5.0), new ArrayList<>()) == 0);
+			then(() -> {
+				List<String> ex = new ArrayList<>();
+				int n = wrong(sw[0], ball(sw[0].player.getEyePosition(), 5.0), ex);
+				if (n > 0) note("swimmer still has " + n + " wrong: " + ex);
+				BlockState g = sw[0].clientBlock(goldInLava), f = sw[0].clientBlock(floorOre), w = sw[0].clientBlock(wallOre);
+				check("In lava: ore standing in the lava, in the floor and in the wall is real (so it can be mined)",
+						g != null && g.is(Blocks.GOLD_ORE) && f != null && f.is(Blocks.DIAMOND_ORE) && w != null && w.is(Blocks.DIAMOND_ORE),
+						"has " + g + ", " + f + ", " + w);
+				ex.clear();
+				n = leaked(sw[0], List.of(farOre), ex);
+				check("In lava: a diamond 10 blocks away in the rock is still stone", n == 0, n + " " + ex);
+				// From the ledge: they see the top of the lava. Mining down into it the way a client does.
+				aim(up[0], base.offset(19, 7, 19));
+			});
+			waitFor("Above lava: a lava block under the top layer that you mine into is sent as lava", 0, 10, () -> {
+				BlockState s = up[0].clientBlock(base.offset(19, 7, 19));
+				return s != null && s.is(Blocks.LAVA);
+			});
+			then(() -> aim(up[0], base.offset(19, 6, 19)));
+			waitFor("Above lava: and the one under that", 0, 10, () -> {
+				BlockState s = up[0].clientBlock(base.offset(19, 6, 19));
+				return s != null && s.is(Blocks.LAVA);
+			});
+			then(() -> aim(up[0], oreInLava));
+			waitFor("Above lava: ore in the lava that you mine through the lava is real", 0, 10, () -> {
+				BlockState s = up[0].clientBlock(oreInLava);
+				return s != null && s.is(Blocks.DIAMOND_ORE);
+			});
+			then(() -> {
+				List<String> ex = new ArrayList<>();
+				int n = leaked(up[0], List.of(farOre, floorOre, wallOre, goldInLava), ex);
+				check("Above lava: ores you didn't mine into stay stone", n == 0, n + " " + ex);
+				check("Above lava: the miner on the ledge isn't in the lava (test setup)", !dev.wardenworks.antiesp.core.Caves.inLava(up[0].player), "" + up[0].player.position());
+				for (Spy s : List.of(sw[0], up[0])) {
+					s.leave();
+					spies.remove(s);
+				}
+			});
+		}
+
+		/** Starts breaking a block the way a client does (doesn't finish it). */
+		void aim(Spy s, BlockPos p) {
+			s.player.gameMode.handleBlockBreakAction(p, net.minecraft.network.protocol.game.ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK,
+					net.minecraft.core.Direction.UP, level.getMaxY(), 0);
+		}
+
+		/** Blocks whose middle is within r of the eye. */
+		List<BlockPos> ball(Vec3 eye, double r) {
+			List<BlockPos> out = new ArrayList<>();
+			BlockPos c = BlockPos.containing(eye);
+			int R = (int) Math.ceil(r);
+			for (BlockPos p : BlockPos.betweenClosed(c.offset(-R, -R, -R), c.offset(R, R, R))) {
+				if (Vec3.atCenterOf(p).distanceTo(eye) <= r) out.add(p.immutable());
+			}
+			return out;
 		}
 
 		/**

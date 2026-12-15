@@ -1006,7 +1006,12 @@ final class CaveSight {
 	 * the server's idea of their eye can be behind) with air in front that they have for real. A real client can only
 	 * aim at blocks like that, so this tells nothing about blocks further in.
 	 */
-	boolean aimable(CaveView cv, CaveMap m, Vec eye, int x, int y, int z) {
+	/** Is there lava at this block (read from the real world)? */
+	interface Lava {
+		boolean at(int x, int y, int z);
+	}
+
+	boolean aimable(CaveView cv, CaveMap m, Vec eye, int x, int y, int z, Lava lava) {
 		final double slack = 0.6;
 		for (int d = 0; d < 6; d++) {
 			int ax = d >> 1;
@@ -1016,7 +1021,8 @@ final class CaveSight {
 			if (pos ? e < plane + 1 - slack : e > plane + slack) continue;
 			int nx = x + (ax == 0 ? (pos ? 1 : -1) : 0), ny = y + (ax == 1 ? (pos ? 1 : -1) : 0), nz = z + (ax == 2 ? (pos ? 1 : -1) : 0);
 			if (ny < m.minY || ny > m.maxY) return true;
-			if (open(m, nx, ny, nz) && !Caves.covered(cv, m.minSection, nx, ny, nz)) return true;
+			// Lava doesn't stop the crosshair (you can mine through it), so lava they have for real counts too.
+			if ((open(m, nx, ny, nz) || lava.at(nx, ny, nz)) && !Caves.covered(cv, m.minSection, nx, ny, nz)) return true;
 		}
 		return false;
 	}

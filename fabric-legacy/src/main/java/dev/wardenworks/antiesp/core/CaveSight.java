@@ -992,9 +992,15 @@ final class CaveSight {
 			if (pos ? e < plane + 1 - slack : e > plane + slack) continue;
 			int nx = x + (ax == 0 ? (pos ? 1 : -1) : 0), ny = y + (ax == 1 ? (pos ? 1 : -1) : 0), nz = z + (ax == 2 ? (pos ? 1 : -1) : 0);
 			if (ny < m.minY || ny > m.maxY) return true;
-			if (open(m, nx, ny, nz) && !Caves.covered(cv, m.minSection, nx, ny, nz)) return true;
+			// Lava doesn't stop the crosshair (you can mine through it), so lava they have for real counts too.
+			if ((open(m, nx, ny, nz) || lava(m, nx, ny, nz)) && !Caves.covered(cv, m.minSection, nx, ny, nz)) return true;
 		}
 		return false;
+	}
+
+	static boolean lava(CaveMap m, int x, int y, int z) {
+		LevelChunk c = m.chunk(x >> 4, z >> 4);
+		return c != null && c.getFluidState(x, y, z).is(net.minecraft.tags.FluidTags.LAVA);
 	}
 
 	/** They aimed at this block (it's in sight): it's sent, and so is what's in sight past it (see look()). */

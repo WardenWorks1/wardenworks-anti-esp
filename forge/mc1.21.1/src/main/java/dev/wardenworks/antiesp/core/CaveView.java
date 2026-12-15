@@ -46,7 +46,7 @@ final class CaveView {
 	/** Where `shown` was started from (it's dropped when the player goes far away, to keep it small). */
 	double originX, originY, originZ;
 	boolean started;
-	int nearX, nearY, nearZ;
+	int nearX, nearY, nearZ, nearR;
 	boolean nearDone;
 	/** Something close by was found this tick: send it now. Otherwise reveals wait for the far look (or FLUSH_EVERY). */
 	boolean urgent;

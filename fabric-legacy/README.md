@@ -6,12 +6,12 @@ Same mod as [`fabric/`](../fabric) (1.21.11), built for Minecraft 1.21 to 1.21.1
 
 | Jar (in `versions/<group>/build/libs/`) | MC versions | Tested in-game |
 |---|---|---|
-| `wardenworks-anti-esp-0.1.0+mc1.21-1.21.1.jar` | 1.21, 1.21.1 | no |
-| `wardenworks-anti-esp-0.1.0+mc1.21.2-1.21.3.jar` | 1.21.2, 1.21.3 | no |
-| `wardenworks-anti-esp-0.1.0+mc1.21.4.jar` | 1.21.4 | no |
-| `wardenworks-anti-esp-0.1.0+mc1.21.5.jar` | 1.21.5 | no |
-| `wardenworks-anti-esp-0.1.0+mc1.21.6-1.21.8.jar` | 1.21.6, 1.21.7, 1.21.8 | no |
-| `wardenworks-anti-esp-0.1.0+mc1.21.9-1.21.10.jar` | 1.21.9, 1.21.10 | no (one early dev run of the arena self test on 1.21.10 passed 84/84) |
+| `wardenworks-anti-esp-0.1.1+mc1.21-1.21.1.jar` | 1.21, 1.21.1 | no |
+| `wardenworks-anti-esp-0.1.1+mc1.21.2-1.21.3.jar` | 1.21.2, 1.21.3 | no |
+| `wardenworks-anti-esp-0.1.1+mc1.21.4.jar` | 1.21.4 | no |
+| `wardenworks-anti-esp-0.1.1+mc1.21.5.jar` | 1.21.5 | no |
+| `wardenworks-anti-esp-0.1.1+mc1.21.6-1.21.8.jar` | 1.21.6, 1.21.7, 1.21.8 | no |
+| `wardenworks-anti-esp-0.1.1+mc1.21.9-1.21.10.jar` | 1.21.9, 1.21.10 | no (one early dev run of the arena self test on 1.21.10 passed 84/84) |
 
 None of these have been run on a real server yet. They compile, and the mixin targets were checked by hand
 against each version's classes, but that's it. Run the self tests before calling any of them done.

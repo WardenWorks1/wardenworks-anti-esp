@@ -37,6 +37,8 @@ loom {
 			source sourceSets.selftest
 			runDir "run-selftest"
 			vmArg "-Dwardenworks.selftest=true"
+			// Just some parts: ./gradlew runSelftest -Ponly=caves,lava
+			vmArg "-Dwardenworks.selftest.only=${project.findProperty('only') ?: ''}"
 			programArgs "--nogui"
 		}
 		// Same tests' real-terrain part: a normal world (fixed seed), digging to bedrock, spectator, dying.

@@ -176,7 +176,7 @@ public final class Caves {
 					long u0 = sightUnits();
 					CaveSight.look(p, cv, m, eye, false);
 					cv.units += sightUnits() - u0;
-					near(cv, m, eye);
+					near(p, cv, m, eye);
 				}
 			}
 		} finally {
@@ -520,7 +520,7 @@ public final class Caves {
 		long u0 = sightUnits();
 		CaveSight.look(p, cv, m, eye, outOfTime);
 		cv.units += sightUnits() - u0;
-		near(cv, m, eye);
+		near(p, cv, m, eye);
 		if (!cv.broke.isEmpty()) {
 			long now = AntiEsp.tickNumber();
 			cv.broke.values().removeIf(t -> now - t > 3); // their block updates are out by now
@@ -630,13 +630,37 @@ public final class Caves {
 		}
 	}
 
-	/** Blocks within caveRevealDistance of the eye are always real. */
-	private static void near(CaveView cv, CaveMap m, Vec3 eye) {
+	/**
+	 * In lava you can't see past it, but you can still mine all around you. So while they're in it, the blocks this
+	 * close are real (otherwise the lava around them would be stone on their screen, and ores they mine wouldn't break).
+	 */
+	static final int LAVA_REVEAL = 6;
+
+	public static boolean inLava(ServerPlayer p) {
+		net.minecraft.world.phys.AABB box = p.getBoundingBox();
+		BlockPos.MutableBlockPos at = new BlockPos.MutableBlockPos();
+		for (int x = Mth.floor(box.minX); x <= Mth.floor(box.maxX - 1e-6); x++) {
+			for (int y = Mth.floor(box.minY); y <= Mth.floor(box.maxY - 1e-6); y++) {
+				for (int z = Mth.floor(box.minZ); z <= Mth.floor(box.maxZ - 1e-6); z++) {
+					if (p.level().getFluidState(at.set(x, y, z)).is(net.minecraft.tags.FluidTags.LAVA)) return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	/** Blocks within caveRevealDistance of the eye are always real (LAVA_REVEAL while in lava). */
+	private static void near(ServerPlayer p, CaveView cv, CaveMap m, Vec3 eye) {
 		int r = AntiEsp.config.caveRevealDistance;
-		if (r <= 0) return;
+		if (inLava(p)) r = Math.max(r, LAVA_REVEAL);
+		if (r <= 0) {
+			cv.nearDone = false; // out of lava: next time in, reveal again (what was shown may be hidden by then)
+			return;
+		}
 		int ex = Mth.floor(eye.x), ey = Mth.floor(eye.y), ez = Mth.floor(eye.z);
-		if (cv.nearDone && ex == cv.nearX && ey == cv.nearY && ez == cv.nearZ) return;
+		if (cv.nearDone && ex == cv.nearX && ey == cv.nearY && ez == cv.nearZ && r == cv.nearR) return;
 		cv.nearDone = true;
+		cv.nearR = r;
 		cv.nearX = ex;
 		cv.nearY = ey;
 		cv.nearZ = ez;

@@ -65,7 +65,7 @@ never reaches the client, packet by packet, through spectator, flying far away a
 ## Usage stats
 
 `Stats`: shortly after the server starts and then every 30 minutes, a background thread POSTs to `<address>/v1/ping`:
-`{"server":"<random id>","mods":[{"id":"wardenworks_antiesp","version":"0.1.0"}],"mc":"1.21.11","software":"fabric","players":3}`.
+`{"server":"<random id>","mods":[{"id":"wardenworks_antiesp","version":"0.1.1"}],"mc":"1.21.11","software":"fabric","players":3}`.
 The random id is made once and kept in the config (`statsServerId`). No IP addresses, names or chat. Failures are logged
 once and never affect the game. `"stats": false` turns it off. The self test sends nothing unless it's run with
 `-Dwardenworks.stats.url=http://...` (which also overrides the address, for testing).

@@ -8,8 +8,8 @@ Two subprojects, one per Minecraft version, each with its own copy of the code:
 
 | Folder | Minecraft | NeoForge | Jar |
 |---|---|---|---|
-| `mc1.21.11` | 1.21.11 | 21.11.48 | `mc1.21.11/build/libs/wardenworks-anti-esp-0.1.0+mc1.21.11-neoforge.jar` |
-| `mc1.21.1` | 1.21.1 | 21.1.268 | `mc1.21.1/build/libs/wardenworks-anti-esp-0.1.0+mc1.21.1-neoforge.jar` |
+| `mc1.21.11` | 1.21.11 | 21.11.48 | `mc1.21.11/build/libs/wardenworks-anti-esp-0.1.1+mc1.21.11-neoforge.jar` |
+| `mc1.21.1` | 1.21.1 | 21.1.268 | `mc1.21.1/build/libs/wardenworks-anti-esp-0.1.1+mc1.21.1-neoforge.jar` |
 
 ## Build
 
@@ -41,8 +41,8 @@ ModDevGradle 2.0.150, Mojang mappings, Java 21. The mixins are the Fabric ones, 
 - Unit tests (`./gradlew test`): line-of-sight math and stats, pass on both versions.
 - 1.21.11: the spy self-test passed on a dev server before testing was paused: arena 84/84 (port 25611) and real
   world 26/26 (port 25612), the same as Fabric. Reports are in `mc1.21.11/selftest-report-*.txt`.
-- 1.21.1: compiles and builds, but hasn't been tested in-game yet. The self-test is ported (`:mc1.21.1:runSelftest`
-  on 25613, `:mc1.21.1:runRealworld` on 25614) but wasn't run. Its locator bar checks are skipped, so it has 82 arena checks.
+- 1.21.1: the arena self-test (`:mc1.21.1:runSelftest`, port 25613) passed 90/90 on 0.1.1, lava checks included.
+  Its locator bar checks are skipped. The real-world test (`:mc1.21.1:runRealworld`, 25614) wasn't run.
 - Neither jar has been started on its own yet. `runJartest` starts a plain server with only the built jar in
   `run-jartest/mods` for that.
 - No real client has joined either version yet.

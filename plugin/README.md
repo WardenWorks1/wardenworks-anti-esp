@@ -2,7 +2,7 @@
 
 Plugin port of the WardenWorks Anti-ESP Fabric mod. Players only get sent the players, mobs, chests and caves they can actually see, so ESP, x-ray and freecam have nothing to show.
 
-**Not tested in-game yet.** It compiles against the 1.21 API and the unit tests pass, but it hasn't been run on a server. Try it on a test server first.
+**Not tested in-game yet.** It starts fine on Paper 1.21.11, but nobody has played on it yet. Try it on a test server first.
 
 ## Versions
 

@@ -18,6 +18,7 @@ import java.util.List;
 import java.util.Locale;
 import org.bukkit.ChunkSnapshot;
 import org.bukkit.Location;
+import org.bukkit.Material;
 import org.bukkit.World;
 import org.bukkit.entity.Player;
 import org.bukkit.util.Vector;
@@ -86,7 +87,8 @@ public final class Caves {
 			s.newTick();
 			m.lazy = true;
 			try {
-				if (!s.aimable(cv, m, eye.eye, x, y, z)) return;
+				World w = p.getWorld();
+				if (!s.aimable(cv, m, eye.eye, x, y, z, (lx, ly, lz) -> w.getBlockAt(lx, ly, lz).getType() == Material.LAVA)) return;
 				aimedAtBlocks++;
 				s.aimedAt(cv, m, x, y, z);
 				s.look(eye, cv, m, eye.eye, false);
@@ -422,7 +424,7 @@ public final class Caves {
 		long u0 = sightUnits();
 		CaveSight.get().look(eye, cv, m, e, outOfTime);
 		cv.units += sightUnits() - u0;
-		near(cv, m, e);
+		near(cv, m, e, inLava(p));
 		if (!cv.broke.isEmpty()) {
 			long now = AntiEsp.now();
 			cv.broke.values().removeIf(t -> now - t > 3);
@@ -459,13 +461,37 @@ public final class Caves {
 		}
 	}
 
-	/** Blocks within caveRevealDistance of the eye are always real. */
-	private static void near(CaveView cv, CaveMap m, Vec eye) {
+	/**
+	 * In lava you can't see past it, but you can still mine all around you. So while they're in it, the blocks this
+	 * close are real (otherwise the lava around them would be stone on their screen, and ores they mine wouldn't break).
+	 */
+	static final int LAVA_REVEAL = 6;
+
+	static boolean inLava(Player p) {
+		org.bukkit.util.BoundingBox b = p.getBoundingBox();
+		World w = p.getWorld();
+		for (int x = Keys.floor(b.getMinX()); x <= Keys.floor(b.getMaxX() - 1e-6); x++) {
+			for (int y = Keys.floor(b.getMinY()); y <= Keys.floor(b.getMaxY() - 1e-6); y++) {
+				for (int z = Keys.floor(b.getMinZ()); z <= Keys.floor(b.getMaxZ() - 1e-6); z++) {
+					if (w.getBlockAt(x, y, z).getType() == Material.LAVA) return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	/** Blocks within caveRevealDistance of the eye are always real (LAVA_REVEAL while in lava). */
+	private static void near(CaveView cv, CaveMap m, Vec eye, boolean inLava) {
 		int r = AntiEsp.config.caveRevealDistance;
-		if (r <= 0) return;
+		if (inLava) r = Math.max(r, LAVA_REVEAL);
+		if (r <= 0) {
+			cv.nearDone = false; // out of lava: next time in, reveal again (what was shown may be hidden by then)
+			return;
+		}
 		int ex = Keys.floor(eye.x), ey = Keys.floor(eye.y), ez = Keys.floor(eye.z);
-		if (cv.nearDone && ex == cv.nearX && ey == cv.nearY && ez == cv.nearZ) return;
+		if (cv.nearDone && ex == cv.nearX && ey == cv.nearY && ez == cv.nearZ && r == cv.nearR) return;
 		cv.nearDone = true;
+		cv.nearR = r;
 		cv.nearX = ex;
 		cv.nearY = ey;
 		cv.nearZ = ez;
