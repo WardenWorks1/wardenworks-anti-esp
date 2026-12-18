@@ -17,6 +17,7 @@ import com.github.retrooper.packetevents.protocol.world.waypoint.ChunkWaypointIn
 import com.github.retrooper.packetevents.protocol.world.waypoint.TrackedWaypoint;
 import com.github.retrooper.packetevents.protocol.world.waypoint.Vec3iWaypointInfo;
 import com.github.retrooper.packetevents.protocol.world.waypoint.WaypointInfo;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerAcknowledgeBlockChanges;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerBlockAction;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerBlockBreakAnimation;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerBlockChange;
@@ -43,15 +44,18 @@ import org.bukkit.entity.EntityType;
 /**
  * The network side. Runs on Netty threads, never takes AntiEsp.LOCK.
  *
- * Block packets are held (cancelled and queued for the player's next tick, in order). Entity packets are dropped for
- * entities the player mustn't have, and a hideable entity's first spawn is held until the tick has decided.
+ * Block packets are held (cancelled and queued for the player's next tick, in order). The "block changes confirmed"
+ * packet is held with them: if it got there first, the client would put back the block it just broke (its last word
+ * from the server) until the held update came, so a broken block showed up again for a moment.
+ *
+ * Entity packets are dropped for entities the player mustn't have, and a hideable entity's first spawn is held until the tick has decided.
  */
 public final class PacketHandler extends PacketListenerAbstract {
 	private static final Set<PacketTypeCommon> HELD = Set.of(
 			PacketType.Play.Server.CHUNK_DATA, PacketType.Play.Server.UNLOAD_CHUNK, PacketType.Play.Server.BLOCK_CHANGE,
 			PacketType.Play.Server.MULTI_BLOCK_CHANGE, PacketType.Play.Server.BLOCK_ENTITY_DATA, PacketType.Play.Server.UPDATE_LIGHT,
 			PacketType.Play.Server.SOUND_EFFECT, PacketType.Play.Server.BLOCK_ACTION, PacketType.Play.Server.EFFECT,
-			PacketType.Play.Server.BLOCK_BREAK_ANIMATION);
+			PacketType.Play.Server.BLOCK_BREAK_ANIMATION, PacketType.Play.Server.ACKNOWLEDGE_BLOCK_CHANGES);
 
 	/** Packets whose first field is the entity id (a VarInt). */
 	private static final Set<PacketTypeCommon> BY_ID = Set.of(
@@ -122,6 +126,7 @@ public final class PacketHandler extends PacketListenerAbstract {
 		else if (type == PacketType.Play.Server.SOUND_EFFECT) w = new WrapperPlayServerSoundEffect(event);
 		else if (type == PacketType.Play.Server.BLOCK_ACTION) w = new WrapperPlayServerBlockAction(event);
 		else if (type == PacketType.Play.Server.EFFECT) w = new WrapperPlayServerEffect(event);
+		else if (type == PacketType.Play.Server.ACKNOWLEDGE_BLOCK_CHANGES) w = new WrapperPlayServerAcknowledgeBlockChanges(event);
 		else w = new WrapperPlayServerBlockBreakAnimation(event);
 		event.setCancelled(true);
 		v.queue.add(w);

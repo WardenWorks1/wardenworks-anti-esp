@@ -13,6 +13,7 @@ import com.github.retrooper.packetevents.protocol.world.chunk.palette.Palette;
 import com.github.retrooper.packetevents.util.Vector3d;
 import com.github.retrooper.packetevents.util.Vector3i;
 import com.github.retrooper.packetevents.wrapper.PacketWrapper;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerAcknowledgeBlockChanges;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerBlockAction;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerBlockBreakAnimation;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerBlockChange;
@@ -410,7 +411,10 @@ public final class AntiEsp {
 			i++;
 		}
 		if (last >= 0) {
-			for (int k = 0; k <= last; k++) v.backlog.poll();
+			for (int k = 0; k <= last; k++) {
+				// confirmations aren't about a world: still sent, or the client keeps its guessed blocks
+				if (v.backlog.poll() instanceof WrapperPlayServerAcknowledgeBlockChanges a) send(v, p, new WrapperPlayServerAcknowledgeBlockChanges(a.getSequence()));
+			}
 			worldChanged(v, p);
 		}
 		World w = p.getWorld();
@@ -496,6 +500,8 @@ public final class AntiEsp {
 			if (w.isGlobalEvent() || !hiddenBlock(v, m, at.getX(), at.getY(), at.getZ())) {
 				send(v, p, new WrapperPlayServerEffect(w.getType(), at, w.getData(), w.isGlobalEvent()));
 			}
+		} else if (o instanceof WrapperPlayServerAcknowledgeBlockChanges w) {
+			send(v, p, new WrapperPlayServerAcknowledgeBlockChanges(w.getSequence()));
 		} else if (o instanceof WrapperPlayServerBlockBreakAnimation w) {
 			Vector3i at = w.getBlockPosition();
 			if (!v.isEntityHidden(w.getEntityId()) && !hiddenBlock(v, m, at.getX(), at.getY(), at.getZ())) {
