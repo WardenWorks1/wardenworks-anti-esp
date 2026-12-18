@@ -2,6 +2,7 @@ package dev.wardenworks.antiesp.core;
 
 import com.github.retrooper.packetevents.PacketEvents;
 import com.github.retrooper.packetevents.manager.server.ServerVersion;
+import com.github.retrooper.packetevents.protocol.nbt.NBTCompound;
 import com.github.retrooper.packetevents.protocol.world.chunk.BaseChunk;
 import com.github.retrooper.packetevents.protocol.world.chunk.Column;
 import com.github.retrooper.packetevents.protocol.world.chunk.TileEntity;
@@ -476,7 +477,7 @@ public final class AntiEsp {
 			}
 		} else if (o instanceof WrapperPlayServerBlockEntityData w) {
 			Vector3i at = w.getPosition();
-			WrapperPlayServerBlockEntityData copy = new WrapperPlayServerBlockEntityData(at, w.getType(), w.getNBT());
+			WrapperPlayServerBlockEntityData copy = new WrapperPlayServerBlockEntityData(at, w.getType(), nbt(w.getNBT()));
 			if (hiddenBlock(v, m, at.getX(), at.getY(), at.getZ())) v.holdTile(copy); // sent when it's shown
 			else send(v, p, copy);
 		} else if (o instanceof WrapperPlayServerUpdateLight w) {
@@ -976,6 +977,15 @@ public final class AntiEsp {
 		return found[best];
 	}
 
+	/**
+	 * Chunk data leaves out the NBT of block entities that have none (a plain chest), but the block entity data
+	 * packet must carry a tag. Sending null there kicks the player ("Expected non-null compound tag").
+	 * An empty tag does nothing on the client.
+	 */
+	private static NBTCompound nbt(@Nullable NBTCompound tag) {
+		return tag != null ? tag : new NBTCompound();
+	}
+
 	/** Sends the real block (and its block entity) at the end of this tick. */
 	private static void reveal(Viewer v, int x, int y, int z, int realId) {
 		long pos = Keys.pos(x, y, z);
@@ -1150,7 +1160,7 @@ public final class AntiEsp {
 					z = (cz << 4) + (z & 15);
 				}
 				if (hiddenBlock(v, m, x, y, z)) {
-					v.holdTile(new WrapperPlayServerBlockEntityData(new Vector3i(x, y, z), te.getType(), te.getNBT()));
+					v.holdTile(new WrapperPlayServerBlockEntityData(new Vector3i(x, y, z), te.getType(), nbt(te.getNBT())));
 				} else {
 					keep.add(te);
 				}
