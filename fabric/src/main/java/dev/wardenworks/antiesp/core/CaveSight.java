@@ -1010,6 +1010,24 @@ final class CaveSight {
 		flushShow(cv, m);
 	}
 
+	/**
+	 * Sends the solid hidden blocks touching this one that they have as fill: what breaking it will show. Air isn't
+	 * sent (the look does the cave once it's really open), so nothing past those blocks shows. Returns how many.
+	 */
+	static int around(CaveView cv, CaveMap m, int x, int y, int z) {
+		shownOf = null;
+		int n = 0;
+		for (int d = 0; d < 6; d++) {
+			int nx = x + DX[d], ny = y + DY[d], nz = z + DZ[d];
+			if (ny < m.minY || ny > m.maxY || !hidden(m, nx, ny, nz) || open(m, nx, ny, nz)) continue;
+			if (!Caves.covered(cv, m.minSection, nx, ny, nz)) continue;
+			show(cv, nx, ny, nz);
+			n++;
+		}
+		flushShow(cv, m);
+		return n;
+	}
+
 	// ---------------------------------------------------------------- the margin
 
 	/** Air in sight found this look (the far look goes on from it). */

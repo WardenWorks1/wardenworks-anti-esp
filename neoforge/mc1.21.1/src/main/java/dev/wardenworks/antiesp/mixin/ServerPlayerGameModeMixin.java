@@ -15,8 +15,8 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /**
- * Digging: a block a player aims at is real for them (no mining stone that isn't there), and the moment they break it,
- * what's behind it (in their sight) is sent, not at the end of the tick.
+ * Digging: a block a player aims at is real for them (no mining stone that isn't there), what's behind it is sent just
+ * before it breaks, and the moment they break it, what it opened up (in their sight) is sent, not at the end of the tick.
  */
 @Mixin(ServerPlayerGameMode.class)
 abstract class ServerPlayerGameModeMixin {
@@ -26,7 +26,12 @@ abstract class ServerPlayerGameModeMixin {
 
 	@Inject(method = "handleBlockBreakAction", at = @At("HEAD"))
 	private void wardenworks$dig(BlockPos pos, ServerboundPlayerActionPacket.Action action, Direction dir, int maxY, int sequence, CallbackInfo ci) {
-		if (action == ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK) Caves.aimedAt(player, pos);
+		if (action == ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK) {
+			Caves.aimedAt(player, pos);
+			Caves.digStarted(player, pos);
+		} else {
+			Caves.digStopped(player, pos);
+		}
 	}
 
 	/** Clicking on a block (placing against it, using it): if they had fill there, they get the real block first. */

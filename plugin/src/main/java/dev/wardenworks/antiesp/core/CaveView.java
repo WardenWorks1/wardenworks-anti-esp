@@ -57,6 +57,18 @@ final class CaveView {
 	/** Sight work done for this player (stats). */
 	long units;
 
+	/** The block they're digging (one that takes a while) and the tick they started. Caves.NONE = none. */
+	long digPos = Caves.NONE, digTick;
+	/** The block whose surroundings were sent ahead of its break, and when. Caves.NONE = none waiting. */
+	long aheadPos = Caves.NONE, aheadTick;
+	/** Sends ahead left (see Caves.digStarted). One is used per send and comes back when the block breaks. */
+	double aheadTries = Caves.AHEAD_TRIES;
+	long aheadRefill;
+	/** The tick they last started breaking a block that breaks at once (a tool that fast). */
+	long instantTick = -1;
+	/** Blocks they broke at once, and when: what's behind the blocks they opened up is sent next tick. */
+	final it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap instantBroke = new it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap();
+
 	/** Still working out what this player can see. */
 	boolean busy() {
 		return near.active || far.active;
@@ -86,5 +98,8 @@ final class CaveView {
 		pending.clear();
 		pendingCount.clear();
 		world = null;
+		digPos = Caves.NONE;
+		aheadPos = Caves.NONE;
+		instantBroke.clear();
 	}
 }

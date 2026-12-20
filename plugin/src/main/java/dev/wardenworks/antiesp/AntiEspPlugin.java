@@ -19,6 +19,7 @@ import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.block.Action;
 import org.bukkit.event.block.BlockBreakEvent;
+import org.bukkit.event.block.BlockDamageAbortEvent;
 import org.bukkit.event.block.BlockDamageEvent;
 import org.bukkit.event.entity.EntityDamageByEntityEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
@@ -98,6 +99,13 @@ public final class AntiEspPlugin extends JavaPlugin implements Listener {
 	public void onDamageBlock(BlockDamageEvent e) {
 		Block b = e.getBlock();
 		Caves.aimedAt(e.getPlayer(), b.getX(), b.getY(), b.getZ());
+		Caves.digStarted(e.getPlayer(), b.getX(), b.getY(), b.getZ(), e.getInstaBreak());
+	}
+
+	@EventHandler(priority = EventPriority.MONITOR)
+	public void onStopDigging(BlockDamageAbortEvent e) {
+		Block b = e.getBlock();
+		Caves.digStopped(e.getPlayer(), b.getX(), b.getY(), b.getZ());
 	}
 
 	@EventHandler(priority = EventPriority.MONITOR)

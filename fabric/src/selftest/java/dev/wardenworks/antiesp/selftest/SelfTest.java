@@ -227,6 +227,7 @@ public final class SelfTest implements ModInitializer {
 						case "deepCaves" -> deepCaves();
 						case "fuzzBlocks" -> fuzzBlocks();
 						case "lava" -> lava();
+						case "ahead" -> ahead();
 						default -> note("unknown part " + part);
 					}
 				}
@@ -495,6 +496,7 @@ public final class SelfTest implements ModInitializer {
 			caves();
 			deepCaves();
 			lava();
+			ahead();
 			fuzzEntities();
 			fuzzBlocks();
 			performance();
@@ -579,6 +581,11 @@ public final class SelfTest implements ModInitializer {
 		int slicesSeen;
 
 		int unseen(Spy s, BlockPos lo, BlockPos hi, int since, java.util.Set<BlockPos> ok, List<String> ex) {
+			return unseen(s, lo, hi, since, ok, ex, false);
+		}
+
+		/** digger: the spy digs, so blocks one ahead of what it could reach and see are fine too (see Caves.digStarted). */
+		int unseen(Spy s, BlockPos lo, BlockPos hi, int since, java.util.Set<BlockPos> ok, List<String> ex, boolean digger) {
 			int bad = 0;
 			List<Vec3> eyes = s.eyes.subList(Math.min(since, s.eyes.size()), s.eyes.size());
 			java.util.Map<BlockPos, Boolean> seenAir = new java.util.HashMap<>();
@@ -595,7 +602,7 @@ public final class SelfTest implements ModInitializer {
 					if (e.distanceToSqr(Vec3.atCenterOf(q)) > 72 * 72) continue;
 					seenIt = Truth.anyPartVisible(level, e, q);
 				}
-				if (seenIt || inMargin(q, eyes, seenAir)) {
+				if (seenIt || inMargin(q, eyes, seenAir) || (digger && oneAhead(q, eyes))) {
 					ok.add(q);
 					continue;
 				}
@@ -643,6 +650,19 @@ public final class SelfTest implements ModInitializer {
 					BlockPos n = c.relative(d);
 					if (Truth.solid(level, n.getX(), n.getY(), n.getZ()) || step.putIfAbsent(n, st + 1) != null) continue;
 					queue.add(n);
+				}
+			}
+			return false;
+		}
+
+		/** Touches a block some eye could see within reach (what breaking that block would show: sent one block ahead). */
+		boolean oneAhead(BlockPos q, List<Vec3> eyes) {
+			for (net.minecraft.core.Direction d : net.minecraft.core.Direction.values()) {
+				BlockPos n = q.relative(d);
+				Vec3 mid = Vec3.atCenterOf(n);
+				for (int i = eyes.size() - 1; i >= 0; i--) {
+					Vec3 e = eyes.get(i);
+					if (e.distanceToSqr(mid) <= 6.5 * 6.5 && Truth.anyPartVisible(level, e, n)) return true;
 				}
 			}
 			return false;
@@ -1039,7 +1059,7 @@ public final class SelfTest implements ModInitializer {
 										Math.sqrt(Vec3.atCenterOf(q).distanceToSqr(eye)), fmt(eye.x, eye.y, eye.z), dev.wardenworks.antiesp.core.Caves.why(mw[0].player, q)));
 							}
 						}
-						bad[1] += unseen(mw[0], lo, hi, 0, okMiner, exMiner);
+						bad[1] += unseen(mw[0], lo, hi, 0, okMiner, exMiner, true);
 						bad[2] += unseen(mw[1], lo, hi, 0, okWatch, exWatch);
 						bad[3]++;
 					}
@@ -1065,7 +1085,7 @@ public final class SelfTest implements ModInitializer {
 					if (k >= spots.size()) return;
 					BlockPos s = spots.get(k);
 					BlockPos lo = new BlockPos(s.getX() - 24, level.getMinY(), s.getZ() - 24), hi = new BlockPos(s.getX() + 24, s.getY() + 4, s.getZ() + 24);
-					bad[1] += unseen(mw[0], lo, hi, 0, okMiner, exMiner);
+					bad[1] += unseen(mw[0], lo, hi, 0, okMiner, exMiner, true);
 					bad[2] += unseen(mw[1], lo, hi, 0, okWatch, exWatch);
 					if (k == 0) {
 						viz.add("shaft", realSlice(mw[0], s));
@@ -1960,6 +1980,125 @@ public final class SelfTest implements ModInitializer {
 			});
 		}
 
+		/**
+		 * One block ahead: what a break will show is sent just before it, so nothing changes on screen when it breaks.
+		 * A spy in a sealed room digs into the wall: slowly, stopping early, starting and stopping over and over, and
+		 * breaking instantly.
+		 */
+		void ahead() {
+			BlockPos base = at(400, 0, 480);
+			BlockPos slow = base.offset(22, 10, 12), slowBack = base.offset(23, 10, 12), slowDeep = base.offset(24, 10, 12);
+			BlockPos quit = base.offset(22, 10, 14), quitBack = base.offset(23, 10, 14);
+			BlockPos fast = base.offset(22, 10, 13), fastAhead = base.offset(24, 10, 13), fastFar = base.offset(25, 10, 13);
+			List<BlockPos> spam = new ArrayList<>();
+			for (int y : new int[] {9, 11}) for (int z = 10; z <= 15; z++) spam.add(base.offset(22, y, z));
+			Spy[] d = new Spy[1];
+			then(() -> {
+				for (int cx = (base.getX() - 16) >> 4; cx <= (base.getX() + 48) >> 4; cx++) {
+					for (int cz = (base.getZ() - 16) >> 4; cz <= (base.getZ() + 48) >> 4; cz++) level.getChunk(cx, cz);
+				}
+				// A sealed block of stone with a room inside; diamonds behind the room's east wall.
+				quickFill(base, base.offset(29, 19, 29), Blocks.STONE.defaultBlockState());
+				quickFill(base.offset(8, 9, 8), base.offset(21, 11, 21), Blocks.AIR.defaultBlockState());
+				for (int y = 9; y <= 11; y++) for (int z = 10; z <= 15; z++) level.setBlock(base.offset(23, y, z), Blocks.DIAMOND_ORE.defaultBlockState(), Block.UPDATE_CLIENTS);
+				level.setBlock(slowDeep, Blocks.EMERALD_ORE.defaultBlockState(), Block.UPDATE_CLIENTS);
+				level.setBlock(fastAhead, Blocks.EMERALD_ORE.defaultBlockState(), Block.UPDATE_CLIENTS);
+				level.setBlock(fastFar, Blocks.GOLD_ORE.defaultBlockState(), Block.UPDATE_CLIENTS);
+			});
+			sleep(5);
+			then(() -> {
+				d[0] = spy("SpyDigger", base.offset(20, 9, 12), -90); // facing the east wall, 1.5 blocks from it
+				d[0].player.getAbilities().invulnerable = true;
+				d[0].player.onUpdateAbilities();
+			});
+			steps.add(age -> age > 100 || d[0].clientBlock(base.offset(20, 9, 12)) != null);
+			waitFor("Dig ahead (setup): the room you're in is real", 0, 20, () ->
+					wrong(d[0], inSight(d[0].player.getEyePosition(), 8), new ArrayList<>()) == 0);
+			then(() -> {
+				var pl = d[0].player;
+				pl.setGameMode(net.minecraft.world.level.GameType.SURVIVAL);
+				pl.setItemInHand(net.minecraft.world.InteractionHand.MAIN_HAND, new ItemStack(Items.IRON_PICKAXE));
+				int n = leaked(d[0], List.of(slowBack, quitBack, fastAhead), new ArrayList<>());
+				check("Dig ahead: before digging, the ores behind the wall are stone", n == 0, n + " real");
+				digStart(d[0], slow);
+				BlockState got = d[0].clientBlock(slowBack);
+				check("Dig ahead: a slow dig doesn't send what's behind right away", got == dev.wardenworks.antiesp.core.Caves.fill(level, slowBack.getY()),
+						"has " + got + " (" + speedOf(d[0], slow) + " a tick)");
+			});
+			waitFor("Dig ahead: a slow dig gets what's behind just before it breaks", 1, 600, () -> has(d[0], slowBack, Blocks.DIAMOND_ORE));
+			then(() -> {
+				check("Dig ahead: ...sent while the block is still there", !level.getBlockState(slow).isAir(), "");
+				digStop(d[0], slow);
+				if (!level.getBlockState(slow).isAir()) d[0].player.gameMode.destroyBlock(slow);
+				d[0].predictBreak(slow);
+				int n = leaked(d[0], List.of(slowDeep), new ArrayList<>());
+				check("Dig ahead: after the break, nothing two blocks deep shows", n == 0, n + " real");
+				digStart(d[0], quit);
+			});
+			sleep(2);
+			then(() -> digAbort(d[0], quit));
+			sleep(60);
+			then(() -> {
+				int n = leaked(d[0], List.of(quitBack), new ArrayList<>());
+				check("Dig ahead: stopping a dig early shows nothing behind it", n == 0, n + " real");
+				// A fast pickaxe (2 ticks a block): what's behind goes at once, so starting and stopping is what's limited.
+				var pl = d[0].player;
+				ItemStack pick = new ItemStack(Items.NETHERITE_PICKAXE);
+				pick.enchant(level.registryAccess().lookupOrThrow(Registries.ENCHANTMENT).getOrThrow(Enchantments.EFFICIENCY), 5);
+				pl.setItemInHand(net.minecraft.world.InteractionHand.MAIN_HAND, pick);
+			});
+			sleep(3); // Efficiency counts from the player's next tick (it's an attribute now)
+			then(() -> {
+				var pl = d[0].player;
+				int shown = 0;
+				float speed = 0;
+				for (BlockPos t : spam) {
+					pl.setOnGround(true);
+					speed = speedOf(d[0], t);
+					digStart(d[0], t);
+					digAbort(d[0], t);
+					if (has(d[0], t.east(), Blocks.DIAMOND_ORE)) shown++;
+				}
+				check("Dig ahead: starting and stopping digs over and over, only the first " + dev.wardenworks.antiesp.core.Caves.AHEAD_TRIES + " show what's behind",
+						shown == dev.wardenworks.antiesp.core.Caves.AHEAD_TRIES, shown + " of " + spam.size() + " showed (" + speed + " a tick)");
+				// Breaking instantly (creative): the next block breaks the moment it's aimed at, so what's behind it is sent now.
+				fly(d[0]);
+				digStart(d[0], fast);
+				d[0].predictBreak(fast);
+				check("Dig ahead: breaking instantly, what's behind the next block is already there",
+						level.getBlockState(fast).isAir() && has(d[0], fastAhead, Blocks.EMERALD_ORE),
+						"block " + level.getBlockState(fast) + ", spy has " + d[0].clientBlock(fastAhead));
+				int n = leaked(d[0], List.of(fastFar), new ArrayList<>());
+				check("Dig ahead: ...and nothing past that", n == 0, n + " real");
+				d[0].leave();
+				spies.remove(d[0]);
+			});
+		}
+
+		void digStart(Spy s, BlockPos p) {
+			s.player.gameMode.handleBlockBreakAction(p, net.minecraft.network.protocol.game.ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK,
+					net.minecraft.core.Direction.WEST, level.getMaxY(), 0);
+		}
+
+		void digStop(Spy s, BlockPos p) {
+			s.player.gameMode.handleBlockBreakAction(p, net.minecraft.network.protocol.game.ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK,
+					net.minecraft.core.Direction.WEST, level.getMaxY(), 0);
+		}
+
+		void digAbort(Spy s, BlockPos p) {
+			s.player.gameMode.handleBlockBreakAction(p, net.minecraft.network.protocol.game.ServerboundPlayerActionPacket.Action.ABORT_DESTROY_BLOCK,
+					net.minecraft.core.Direction.WEST, level.getMaxY(), 0);
+		}
+
+		boolean has(Spy s, BlockPos p, Block b) {
+			BlockState st = s.clientBlock(p);
+			return st != null && st.is(b);
+		}
+
+		float speedOf(Spy s, BlockPos p) {
+			return level.getBlockState(p).getDestroyProgress(s.player, level, p);
+		}
+
 		/** Starts breaking a block the way a client does (doesn't finish it). */
 		void aim(Spy s, BlockPos p) {
 			s.player.gameMode.handleBlockBreakAction(p, net.minecraft.network.protocol.game.ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK,
@@ -2061,7 +2200,7 @@ public final class SelfTest implements ModInitializer {
 					note(d + " | " + dev.wardenworks.antiesp.core.Caves.debugSight(miner.player, miner.player.blockPosition()) + " budgetHits=" + AntiEsp.budgetHits);
 				}
 				// ...and nothing anyone couldn't have seen from where they were is.
-				bad[1] += unseen(miner, lo.offset(-2, 0, -2), hi.offset(2, 2, 2), 0, okMiner, exMiner);
+				bad[1] += unseen(miner, lo.offset(-2, 0, -2), hi.offset(2, 2, 2), 0, okMiner, exMiner, true);
 				bad[2] += unseen(far, lo.offset(-2, 0, -2), hi.offset(2, 2, 2), 0, okFar, exFar);
 				bad[3]++;
 			};

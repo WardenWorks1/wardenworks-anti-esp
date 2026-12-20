@@ -17,6 +17,7 @@ import java.util.BitSet;
 import java.util.List;
 import java.util.Locale;
 import org.bukkit.ChunkSnapshot;
+import org.bukkit.GameMode;
 import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.World;
@@ -69,7 +70,7 @@ public final class Caves {
 
 	/**
 	 * A player started breaking a block, or clicked on one. If they have fill there, they get the real block now:
-	 * otherwise they'd mine stone that isn't there.
+	 * otherwise they'd mine stone that isn't there. What's behind it is digStarted's job.
 	 */
 	public static void aimedAt(Player p, int x, int y, int z) {
 		synchronized (AntiEsp.LOCK) {
@@ -111,12 +112,144 @@ public final class Caves {
 			CaveMap m = mapFor(v, p);
 			if (m == null) return;
 			CaveView cv = v.caves;
+			long key = Keys.pos(x, y, z), now = AntiEsp.now();
+			if (cv.digPos == key) cv.digPos = NONE;
+			if (cv.aheadPos == key) { // what was sent ahead got used: the try comes back
+				cv.aheadPos = NONE;
+				cv.aheadTries = Math.min(AHEAD_TRIES, cv.aheadTries + 1);
+			}
 			if (!cv.started || cv.covered.isEmpty() || v.exemptNow) return;
-			cv.broke.put(Keys.pos(x, y, z), AntiEsp.now());
+			cv.broke.put(key, now);
+			if ((cv.instantTick == now || p.getGameMode() == GameMode.CREATIVE) && cv.instantBroke.size() < 4) cv.instantBroke.put(key, now);
 			if (covered(cv, m.minSection, x, y, z)) {
 				CaveSight s = CaveSight.get();
 				s.newTick();
 				s.aimedAt(cv, m, x, y, z);
+			}
+		}
+	}
+
+	// ---------------------------------------------------------------- one block ahead
+
+	/**
+	 * A client breaks a block on its own screen before the server hears about it, so what's behind used to show as stone
+	 * for a moment and then change. So what the break will show (the solid blocks touching it) is sent just before:
+	 * - a dig that takes a while: once it's about their ping away from done. A dig stopped after that uses up one of
+	 *   AHEAD_TRIES tries (one comes back every AHEAD_REFILL ticks), so starting and stopping digs everywhere shows nothing.
+	 * - a block that breaks at once (creative, or a tool that fast): the next one breaks the moment it's aimed at, so
+	 *   right after each break, the blocks it opened up that are in reach in front of them get what's behind sent.
+	 * Air behind isn't sent ahead (the cave is looked at once the block breaks, as before).
+	 */
+	public static final int AHEAD_TRIES = 8, AHEAD_REFILL = 40;
+	static final long NONE = Long.MIN_VALUE;
+	/** Blocks sent ahead of a break (stats). */
+	public static long aheadBlocks;
+
+	/** A player started digging a block. instant: it breaks right away. */
+	public static void digStarted(Player p, int x, int y, int z, boolean instant) {
+		synchronized (AntiEsp.LOCK) {
+			if (!AntiEsp.active()) return;
+			Viewer v = AntiEsp.existing(p.getUniqueId());
+			if (v == null) return;
+			CaveMap m = mapFor(v, p);
+			if (m == null) return;
+			CaveView cv = v.caves;
+			cv.digPos = NONE;
+			if (!cv.started || cv.covered.isEmpty() || v.exemptNow) return;
+			long now = AntiEsp.now();
+			if (instant || p.getGameMode() == GameMode.CREATIVE) {
+				cv.instantTick = now; // breaks right now: broke() queues the look ahead
+				return;
+			}
+			cv.digPos = Keys.pos(x, y, z);
+			cv.digTick = now;
+			CaveSight s = CaveSight.get();
+			boolean sent;
+			s.newTick();
+			m.lazy = true;
+			try {
+				sent = digAhead(v, p, m, s, now); // a quick dig: right away
+			} finally {
+				m.lazy = false;
+				s.newTick();
+			}
+			if (sent) {
+				flush(v, p, m);
+				cv.urgent = false;
+				cv.sinceFlush = 0;
+			}
+		}
+	}
+
+	/** They stopped digging before it broke. */
+	public static void digStopped(Player p, int x, int y, int z) {
+		synchronized (AntiEsp.LOCK) {
+			Viewer v = AntiEsp.existing(p.getUniqueId());
+			if (v != null && v.caves.digPos == Keys.pos(x, y, z)) v.caves.digPos = NONE;
+		}
+	}
+
+	/** The dig is about their ping from done: what's behind is queued. True when something was. */
+	private static boolean digAhead(Viewer v, Player p, CaveMap m, CaveSight s, long now) {
+		CaveView cv = v.caves;
+		if (cv.aheadPos != NONE && now - cv.aheadTick > 40) cv.aheadPos = NONE; // never broke: the try stays used
+		if (cv.digPos == NONE) return false;
+		int x = Keys.x(cv.digPos), y = Keys.y(cv.digPos), z = Keys.z(cv.digPos);
+		World w = p.getWorld();
+		org.bukkit.block.Block b = w.getBlockAt(x, y, z);
+		float per = b.getType().isAir() ? 0 : b.getBreakSpeed(p);
+		long done = now - cv.digTick;
+		Location eye = p.getEyeLocation();
+		if (per <= 0 || done > 1200 || eye.distanceSquared(new Location(w, x + 0.5, y + 0.5, z + 0.5)) > 7 * 7) {
+			cv.digPos = NONE;
+			return false;
+		}
+		// Ticks until their client breaks it: it adds `per` every tick, from the tick it started.
+		long left = (long) Math.ceil(1.0 / per) - 1 - done;
+		int lead = 2 + Math.min(8, (p.getPing() + 49) / 50);
+		if (left > lead) return false;
+		cv.digPos = NONE;
+		cv.aheadTries = Math.min(AHEAD_TRIES, cv.aheadTries + (now - cv.aheadRefill) / (double) AHEAD_REFILL);
+		cv.aheadRefill = now;
+		Vec e = new Vec(eye.getX(), eye.getY(), eye.getZ());
+		if (cv.aheadTries < 1 || !s.aimable(cv, m, e, x, y, z, (lx, ly, lz) -> w.getBlockAt(lx, ly, lz).getType() == Material.LAVA)) return false;
+		int n = s.around(cv, m, x, y, z);
+		if (n == 0) return false;
+		cv.aheadTries--;
+		cv.aheadPos = Keys.pos(x, y, z);
+		cv.aheadTick = now;
+		aheadBlocks += n;
+		return true;
+	}
+
+	/**
+	 * Blocks they broke at once: the blocks each opened up that they could break next (in reach, in front of them) get
+	 * what's behind them sent. Waits (two ticks at most) for the break's block update, so the map has it open.
+	 */
+	private static void aheadOfInstant(Player p, CaveView cv, CaveMap m, CaveSight s, Vec eye, Vec look) {
+		long now = AntiEsp.now();
+		World w = p.getWorld();
+		var it = cv.instantBroke.long2LongEntrySet().iterator();
+		while (it.hasNext()) {
+			var en = it.next();
+			long pos = en.getLongKey();
+			int bx = Keys.x(pos), by = Keys.y(pos), bz = Keys.z(pos);
+			if (!s.open(m, bx, by, bz)) {
+				if (now - en.getLongValue() > 2) it.remove();
+				continue;
+			}
+			it.remove();
+			for (int d = 0; d < 6; d++) {
+				int x = bx + (d == 0 ? 1 : d == 1 ? -1 : 0), y = by + (d == 2 ? 1 : d == 3 ? -1 : 0), z = bz + (d == 4 ? 1 : d == 5 ? -1 : 0);
+				if (s.open(m, x, y, z)) continue;
+				double dx = x + 0.5 - eye.x, dy = y + 0.5 - eye.y, dz = z + 0.5 - eye.z;
+				double len2 = dx * dx + dy * dy + dz * dz;
+				if (len2 > 6 * 6) continue; // out of reach
+				if (dx * look.x + dy * look.y + dz * look.z < 0.5 * Math.sqrt(len2)) continue; // not in front of them
+				if (!s.aimable(cv, m, eye, x, y, z, (lx, ly, lz) -> w.getBlockAt(lx, ly, lz).getType() == Material.LAVA)) continue;
+				int n = s.around(cv, m, x, y, z);
+				if (n > 0) cv.urgent = true;
+				aheadBlocks += n;
 			}
 		}
 	}
@@ -425,6 +558,8 @@ public final class Caves {
 		CaveSight.get().look(eye, cv, m, e, outOfTime);
 		cv.units += sightUnits() - u0;
 		near(cv, m, e, inLava(p));
+		if (!cv.instantBroke.isEmpty()) aheadOfInstant(p, cv, m, CaveSight.get(), e, eye.look);
+		if ((cv.digPos != NONE || cv.aheadPos != NONE) && digAhead(v, p, m, CaveSight.get(), AntiEsp.now())) cv.urgent = true;
 		if (!cv.broke.isEmpty()) {
 			long now = AntiEsp.now();
 			cv.broke.values().removeIf(t -> now - t > 3);
@@ -713,9 +848,9 @@ public final class Caves {
 		long seen = 0;
 		for (Viewer v : AntiEsp.VIEWERS.values()) seen += v.caves.shownCount;
 		return String.format(Locale.ROOT,
-				"%d chunks known, %d mapped (%.3f ms each), %d hidden blocks seen by players now, %d blocks revealed, %d aimed at; "
+				"%d chunks known, %d mapped (%.3f ms each), %d hidden blocks seen by players now, %d blocks revealed, %d aimed at, %d sent ahead; "
 						+ "sight: %d looks, %d lines, %.1fk units, %.1f ms total",
-				known, chunks, classified == 0 ? 0 : classifyNanos / (double) classified / 1e6, seen, revealedBlocks, aimedAtBlocks,
+				known, chunks, classified == 0 ? 0 : classifyNanos / (double) classified / 1e6, seen, revealedBlocks, aimedAtBlocks, aheadBlocks,
 				CaveSight.looks, CaveSight.rays, sightUnits() / 1e3, CaveSight.nanos / 1e6);
 	}
 }
