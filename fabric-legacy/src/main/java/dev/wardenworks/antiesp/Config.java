@@ -48,6 +48,7 @@ public final class Config {
 	public int caveEntranceDistance = 16;
 	public int caveRevealDistance = 0;
 	public int caveSightMargin = 3;
+	public int caveRevealGroup = 12;
 	public int caveFloodRadius = 64;
 	public int caveFloodMaxBlocks = 100000;
 	public double alwaysVisibleDistance = 4.0;
@@ -100,6 +101,7 @@ public final class Config {
 		caveEntranceDistance = (int) clamp(caveEntranceDistance, 0, 48);
 		caveRevealDistance = (int) clamp(caveRevealDistance, 0, 8);
 		caveSightMargin = (int) clamp(caveSightMargin, 0, 6);
+		caveRevealGroup = (int) clamp(caveRevealGroup, 0, 32);
 		caveFloodRadius = (int) clamp(caveFloodRadius, 16, 128);
 		caveFloodMaxBlocks = (int) clamp(caveFloodMaxBlocks, 1000, 1_000_000);
 		if (bypassPermission == null || bypassPermission.isBlank()) bypassPermission = "wardenworks.antiesp.bypass";
@@ -177,6 +179,9 @@ public final class Config {
 				  // cave past it. Hides the loading (it happens just out of view) and blocks you only see a sliver of
 				  // show at once. 0 = strictly only what's in sight.
 				  "caveSightMargin": %d,
+				  // Caves load in patches this big (in blocks) instead of block by block: once you see part of a cave,
+				  // the rest of that cave inside the patch loads with it. 0 = block by block.
+				  "caveRevealGroup": %d,
 				  // How far (in blocks) you can see into hidden caves, and the most blocks checked per look.
 				  "caveFloodRadius": %d,
 				  "caveFloodMaxBlocks": %d,
@@ -237,7 +242,7 @@ public final class Config {
 				}
 				""".formatted(enabled, hide.players, hide.mobs, hide.armorStands, hide.itemFrames, hide.minecarts,
 				hide.boats, hide.droppedItems, hideBlocks, list(hiddenBlocks, "  "), hideCaves, list(caveWorlds, "  "),
-				caveOpenDepth, caveEntranceDistance, caveRevealDistance, caveSightMargin, caveFloodRadius, caveFloodMaxBlocks, num(alwaysVisibleDistance),
+				caveOpenDepth, caveEntranceDistance, caveRevealDistance, caveSightMargin, caveRevealGroup, caveFloodRadius, caveFloodMaxBlocks, num(alwaysVisibleDistance),
 				num(blockAlwaysVisibleDistance), hideDelayTicks, showTeammates, num(teammateMinutes), num(teammateDistance), showGlowing, combatShowTicks,
 				thirdPersonCameras, predictMovement, num(entityPadding), spoofHealth, stripEquipment, fuzzSounds,
 				soundGrid, protectLocatorBar, num(tickBudgetMs), list(disabledWorlds, "  "), GSON.toJson(bypassPermission),

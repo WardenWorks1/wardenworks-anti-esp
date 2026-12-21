@@ -222,6 +222,9 @@ public final class SelfTest implements ModInitializer {
 			}
 			// For quick runs while working on one part: -Dwardenworks.selftest.only=caves,deepCaves,fuzzBlocks
 			String only = System.getProperty("wardenworks.selftest.only", "");
+			// The strict "only what you can see" checks are for the sight itself: patches (caveRevealGroup) are off except in
+			// groups(), which checks them.
+			then(() -> AntiEsp.config.caveRevealGroup = 0);
 			if (!only.isEmpty()) {
 				then(() -> AntiEsp.config.hideDelayTicks = 20);
 				for (String part : only.split(",")) {
@@ -232,6 +235,8 @@ public final class SelfTest implements ModInitializer {
 						case "ahead" -> ahead();
 						case "lavaLake" -> lavaLake();
 						case "teammates" -> teammates();
+						case "groups" -> groups();
+						case "farLook" -> farLook();
 						default -> note("unknown part " + part);
 					}
 				}
@@ -504,6 +509,8 @@ public final class SelfTest implements ModInitializer {
 			ahead();
 			lavaLake();
 			teammates();
+			groups();
+			farLook();
 			fuzzEntities();
 			fuzzBlocks();
 			performance();
@@ -990,6 +997,7 @@ public final class SelfTest implements ModInitializer {
 			com.google.gson.JsonObject viz = new com.google.gson.JsonObject();
 			then(() -> {
 				AntiEsp.config.hideDelayTicks = 20;
+				AntiEsp.config.caveRevealGroup = 0; // strict checks below are for the sight itself
 				// Land spots near spawn (skip water), at least 120 blocks apart, with the ground around them generated.
 				//#if MC >= 1.21.9
 				BlockPos sp = level.getRespawnData().pos();
@@ -2150,6 +2158,140 @@ public final class SelfTest implements ModInitializer {
 				for (Spy x : s) {
 					x.leave();
 					spies.remove(x);
+				}
+			});
+		}
+
+		/** A spy looking at `target` from `feet` (yaw and pitch worked out). */
+		Spy spyLooking(String name, BlockPos feet, Vec3 target) {
+			return spyLooking(name, feet, target, 0);
+		}
+
+		/** Same, turned `turn` degrees to the side of it. */
+		Spy spyLooking(String name, BlockPos feet, Vec3 target, float turn) {
+			Spy s = new Spy(server, name);
+			double x = feet.getX() + 0.5, y = feet.getY(), z = feet.getZ() + 0.5;
+			double dx = target.x - x, dy = target.y - (y + 1.62), dz = target.z - z;
+			float yaw = (float) Math.toDegrees(Math.atan2(-dx, dz)), pitch = (float) -Math.toDegrees(Math.atan2(dy, Math.sqrt(dx * dx + dz * dz)));
+			s.join(level, x, y, z, yaw + turn, pitch);
+			spies.add(s);
+			s.player.getAbilities().invulnerable = true;
+			s.player.onUpdateAbilities();
+			return s;
+		}
+
+		/** How many of these the spy has for real. */
+		int realCount(Spy s, List<BlockPos> cells) {
+			int n = 0;
+			for (BlockPos p : cells) if (s.clientBlock(p) == level.getBlockState(p)) n++;
+			return n;
+		}
+
+		/**
+		 * Caves load in patches (caveRevealGroup): seeing part of a cave sends the rest of that same air in the patch, with
+		 * its walls, round corners you can't see past. Another cave in the patch that isn't joined to it stays hidden, and
+		 * so does the cave past the patch's edge.
+		 */
+		void groups() {
+			BlockPos base = at(400, 0, 720);
+			final int g = 12;
+			BlockPos anchor = base.offset(24, 12, 12);
+			BlockPos c = new BlockPos(Math.floorDiv(anchor.getX(), g) * g, Math.floorDiv(anchor.getY(), g) * g, Math.floorDiv(anchor.getZ(), g) * g);
+			List<BlockPos> round = new ArrayList<>(), pocket = new ArrayList<>(), past = new ArrayList<>(), front = new ArrayList<>();
+			Spy[] sp = new Spy[1];
+			then(() -> {
+				for (int cx = (base.getX() - 16) >> 4; cx <= (base.getX() + 64) >> 4; cx++) {
+					for (int cz = (base.getZ() - 16) >> 4; cz <= (base.getZ() + 48) >> 4; cz++) level.getChunk(cx, cz);
+				}
+				AntiEsp.config.caveRevealGroup = g;
+				quickFill(base, base.offset(47, 31, 31), Blocks.STONE.defaultBlockState());
+				quickFill(c.offset(-12, 2, 0), c.offset(-9, 4, 4), Blocks.AIR.defaultBlockState()); // the room they're in
+				quickFill(c.offset(-8, 3, 2), c.offset(0, 3, 2), Blocks.AIR.defaultBlockState()); // a long narrow tunnel east
+				quickFill(c.offset(1, 2, 1), c.offset(5, 4, 3), Blocks.AIR.defaultBlockState()); // the cave: what they see of it
+				quickFill(c.offset(1, 2, 4), c.offset(3, 4, 14), Blocks.AIR.defaultBlockState()); // round the corner, on past the patch
+				quickFill(c.offset(8, 2, 8), c.offset(10, 4, 10), Blocks.AIR.defaultBlockState()); // a sealed pocket in the same patch
+				for (int x = 1; x <= 3; x++) level.setBlock(c.offset(x, 1, 10), Blocks.DIAMOND_ORE.defaultBlockState(), Block.UPDATE_CLIENTS);
+				for (int x = 1; x <= 3; x++) for (int y = 2; y <= 4; y++) for (int z = 8; z <= 10; z++) round.add(c.offset(x, y, z));
+				for (int x = 1; x <= 3; x++) round.add(c.offset(x, 1, 10));
+				for (int x = 8; x <= 10; x++) for (int y = 2; y <= 4; y++) for (int z = 8; z <= 10; z++) pocket.add(c.offset(x, y, z));
+				for (int x = 1; x <= 3; x++) for (int y = 2; y <= 4; y++) for (int z = 13; z <= 14; z++) past.add(c.offset(x, y, z));
+				for (int y = 2; y <= 4; y++) for (int z = 1; z <= 3; z++) front.add(c.offset(6, y, z));
+			});
+			sleep(5);
+			then(() -> sp[0] = spyLooking("SpyPatch", c.offset(-11, 2, 2), Vec3.atCenterOf(c.offset(6, 3, 2))));
+			waitFor("Patches (setup): the cave wall at the end of the tunnel is real", 0, 40, () -> realCount(sp[0], front) == front.size());
+			sleep(10);
+			then(() -> {
+				Vec3 eye = sp[0].player.getEyePosition();
+				int seen = 0;
+				for (BlockPos q : round) if (Truth.anyPartVisible(level, eye, q)) seen++;
+				check("Patches (setup): the far end round the corner really is out of sight", seen == 0, seen + " in sight");
+				int r = realCount(sp[0], round);
+				check("Patches: the rest of a cave you see part of loads with it (round a corner, same 12x12x12 patch)", r == round.size(), r + " of " + round.size() + " real");
+				int k = realCount(sp[0], pocket);
+				check("Patches: a cave in the same patch that isn't joined to it stays hidden", k == 0, k + " of " + pocket.size() + " sent");
+				int x = realCount(sp[0], past);
+				check("Patches: the same cave past the patch's edge isn't sent", x == 0, x + " of " + past.size() + " sent");
+				AntiEsp.config.caveRevealGroup = 0;
+				sp[0].leave();
+				spies.remove(sp[0]);
+			});
+		}
+
+		/**
+		 * Far away, standing still: a cave across a 40-block pit open to the sky. From the surface, looking at it (lines
+		 * round the crosshair go out to view distance), and from a cave on the other side, looking 30 degrees off it.
+		 */
+		void farLook() {
+			BlockPos base = at(400, 0, 800);
+			List<BlockPos> room = new ArrayList<>();
+			Spy[] sp = new Spy[2];
+			List<List<BlockPos>> want = new ArrayList<>();
+			then(() -> {
+				for (int cx = (base.getX() - 16) >> 4; cx <= (base.getX() + 112) >> 4; cx++) {
+					for (int cz = (base.getZ() - 16) >> 4; cz <= (base.getZ() + 48) >> 4; cz++) level.getChunk(cx, cz);
+				}
+				quickFill(base, base.offset(99, 40, 31), Blocks.STONE.defaultBlockState());
+				quickFill(base.offset(20, 10, 2), base.offset(59, 40, 29), Blocks.AIR.defaultBlockState()); // the pit, open to the sky
+				quickFill(base.offset(60, 28, 12), base.offset(72, 38, 18), Blocks.AIR.defaultBlockState()); // a tunnel into the far wall
+				quickFill(base.offset(73, 26, 6), base.offset(78, 39, 24), Blocks.AIR.defaultBlockState()); // a room at its end (hidden)
+				quickFill(base.offset(4, 34, 13), base.offset(19, 38, 17), Blocks.AIR.defaultBlockState()); // a cave on the near side
+				for (int y = 26; y <= 39; y++) for (int z = 6; z <= 24; z++) {
+					room.add(base.offset(79, y, z));
+					if (y % 2 == 0 && z % 3 == 0) level.setBlock(base.offset(79, y, z), Blocks.GOLD_ORE.defaultBlockState(), Block.UPDATE_CLIENTS);
+				}
+			});
+			sleep(5);
+			then(() -> {
+				Vec3 target = Vec3.atCenterOf(base.offset(79, 32, 15));
+				sp[0] = spyLooking("SpySurface", base.offset(18, 41, 15), target);
+				// From the near cave, turned 30 degrees away from the far tunnel.
+				sp[1] = spyLooking("SpyCaveSide", base.offset(5, 34, 15), target, 30);
+			});
+			steps.add(age -> age > 60 || (sp[0].clientBlock(base.offset(79, 32, 15)) != null && sp[1].clientBlock(base.offset(79, 32, 15)) != null));
+			then(() -> {
+				for (Spy s : sp) {
+					Vec3 eye = s.player.getEyePosition();
+					List<BlockPos> w = new ArrayList<>();
+					for (BlockPos q : room) if (dev.wardenworks.antiesp.core.Caves.hiddenAt(level, q) && Truth.blockClearlyVisible(level, eye, q)) w.add(q);
+					want.add(w);
+				}
+				check("Far look (setup): part of the far room's back wall is in sight from both", !want.get(0).isEmpty() && !want.get(1).isEmpty(),
+						want.get(0).size() + " / " + want.get(1).size());
+			});
+			waitFor("Far look: from the surface, a cave 60 blocks away across a pit loads while you stand still looking at it", 0, 20,
+					() -> realCount(sp[0], want.get(0)) == want.get(0).size());
+			waitFor("Far look: from a cave, a cave across the open pit loads even 30 degrees off where you look", 0, 40,
+					() -> realCount(sp[1], want.get(1)) == want.get(1).size());
+			then(() -> {
+				for (int i = 0; i < 2; i++) {
+					List<String> ex = new ArrayList<>();
+					int leak = unseen(sp[i], base, base.offset(99, 40, 31), 0, new java.util.HashSet<>(), ex);
+					check("Far look: " + sp[i].name + " gets nothing it can't see", leak == 0, leak + " " + ex);
+				}
+				for (Spy s : sp) {
+					s.leave();
+					spies.remove(s);
 				}
 			});
 		}

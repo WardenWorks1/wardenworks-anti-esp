@@ -51,6 +51,8 @@ final class CaveMap {
 	int version;
 	final int minY, maxY, minSection, sectionCount;
 	final int k;
+	/** Highest y any chunk worked out so far has hidden blocks at (only goes up): nothing hidden is above it. */
+	int topHidden = Integer.MIN_VALUE;
 	final Long2ObjectOpenHashMap<ChunkCaves> chunks = new Long2ObjectOpenHashMap<>();
 	/** Per chunk: y just above the highest solid block of each column (z << 4 | x). */
 	private final Long2ObjectOpenHashMap<short[]> tops = new Long2ObjectOpenHashMap<>(); // y fits in a short: half the memory
@@ -495,6 +497,11 @@ final class CaveMap {
 			}
 			if (marks[s] != null) for (int w = 0; w < Bits.WORDS; w++) h[w] &= ~marks[s][w];
 			hideable[s] = Bits.compact(h);
+		}
+		for (int s = sectionCount - 1; s >= 0; s--) {
+			if (hideable[s] == null) continue;
+			topHidden = Math.max(topHidden, ((minSection + s) << 4) + 15);
+			break;
 		}
 		Caves.classified++;
 		Caves.classifyNanos += System.nanoTime() - t0;

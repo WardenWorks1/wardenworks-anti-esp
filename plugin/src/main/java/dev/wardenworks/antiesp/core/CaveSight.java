@@ -482,6 +482,7 @@ final class CaveSight {
 			if (cv.shownCount != shown0) cv.urgent = true;
 		}
 		margin(cv, m);
+		group(cv, m, late);
 		if (!cv.urgent && closeBy(eye)) cv.urgent = true; // whichever look found them: close by goes out now
 		flushShow(cv, m);
 		blind = null;
@@ -841,8 +842,11 @@ final class CaveSight {
 	static final double RAY_MOVE = 3, RAY_RESTART = 12;
 	/** Steps per player per tick (and when Anti-ESP is out of time this tick). */
 	static final int RAY_BUDGET = 200_000, RAY_LATE_BUDGET = 6_000;
-	/** A line gives up after this many see-through blocks in a row that aren't hidden (it's left the caves). */
-	static final int RAY_OPEN_RUN = 24;
+	/**
+	 * A line gives up after this many see-through blocks in a row that aren't hidden (it's left the caves): enough to
+	 * cross a ravine or a big open cave to the cave mouths on the other side. Lines round the crosshair go further.
+	 */
+	static final int RAY_OPEN_RUN = 64, AIM_OPEN_RUN = 160, NEAR_OPEN_RUN = 24;
 	/** Most blocks kept per player as just out of sight (see Rays.misses). */
 	static final int MISS_MAX = 4096;
 	/** Most blocks around where a line lands that are looked at (in each direction, along the floor or wall). */
@@ -953,7 +957,7 @@ final class CaveSight {
 		double lx = look.x - cv.aimLx, ly = look.y - cv.aimLy, lz = look.z - cv.aimLz;
 		double ex = eye.x - r.ex, ey = eye.y - r.ey, ez = eye.z - r.ez;
 		boolean moved = ex * ex + ey * ey + ez * ez > 0.5 * 0.5;
-		boolean again = changed || !r.done || moved || lx * lx + ly * ly + lz * lz > 0.02 * 0.02;
+		boolean again = changed || !r.done || moved || lx * lx + ly * ly + lz * lz > 0.03 * 0.03;
 		// The full cast just started from about here and is done: the cone would find nothing new.
 		Rays full = cv.rays;
 		double fx = eye.x - full.ex, fy = eye.y - full.ey, fz = eye.z - full.ez;
@@ -970,7 +974,7 @@ final class CaveSight {
 			cv.aimLy = look.y;
 			cv.aimLz = look.z;
 			int bx = Keys.floor(eye.x), by = Keys.floor(eye.y), bz = Keys.floor(eye.z);
-			if (!hidden(m, bx, by, bz) || !open(m, bx, by, bz)) return; // not in a cave
+			if (!open(m, bx, by, bz)) return; // eye inside a block
 			r.active = true;
 			r.maxDist = viewDistance(p);
 			// Moved: what came out from behind something since (shadows move as you walk) is looked around from first.
@@ -1187,8 +1191,8 @@ final class CaveSight {
 					show(cv, x, y, z);
 					fresh = true;
 				}
-			} else if (through && ++openRun > RAY_OPEN_RUN) {
-				break;
+			} else if (through && (++openRun > (r.aim ? AIM_OPEN_RUN : RAY_OPEN_RUN) || (dy >= 0 && y > m.topHidden))) {
+				break; // left the caves for good, or going up into the sky above everything hidden
 			}
 			if (!through) {
 				// Landed on a floor or wall. The lower the angle, the further apart lines land on it: look around there.
@@ -1197,7 +1201,10 @@ final class CaveSight {
 				double c = lastAxis == 0 ? Math.abs(dx) : lastAxis == 1 ? Math.abs(dy) : lastAxis == 2 ? Math.abs(dz) : 1;
 				double gap = Math.min(RAY_GAP, size * Math.max(t, 1));
 				int left = Math.min(SPREAD_MAX, (int) Math.ceil(0.5 * gap / Math.max(c, 0.04)) + 1);
-				if (!fresh && !r.aim && Bits.get(hid, i)) left = Math.min(left, 2);
+				// Lines that came a long way over open ground (past where 0.1.5 stopped them) only look right round where they
+				// land on it, or far terrain would cost a lot; on lava and near ground they look round fully.
+				boolean hiddenHere = Bits.get(hid, i);
+				if (hiddenHere ? !fresh && !r.aim : openRun > NEAR_OPEN_RUN && !r.aim) left = Math.min(left, 2);
 				if (r.spread.visit(x, y, z)) {
 					r.spread.queue.enqueue(Keys.pos(x, y, z));
 					r.spreadLeft.enqueue(left << 8 | left);
@@ -1459,6 +1466,78 @@ final class CaveSight {
 			if (dx * dx + dy * dy + dz * dz <= 20 * 20) return true;
 		}
 		return false;
+	}
+
+	public static long groupUnits, groupShown;
+	private final it.unimi.dsi.fastutil.longs.LongArrayList GROUP_SEEDS = new it.unimi.dsi.fastutil.longs.LongArrayList();
+	private final it.unimi.dsi.fastutil.longs.LongOpenHashSet GROUP_SEEN = new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
+	private final LongArrayFIFOQueue GROUP_QUEUE = new LongArrayFIFOQueue();
+
+	/**
+	 * Caves load in patches (config caveRevealGroup, a grid of cubes that size): once part of a cave is seen, the rest
+	 * of that same air inside the cube, with its walls, goes out with it, so it doesn't fill in block by block. Only air
+	 * joined to what was seen: another cave in the cube behind rock stays hidden.
+	 */
+	private void group(CaveView cv, CaveMap m, boolean late) {
+		int g = AntiEsp.config.caveRevealGroup;
+		if (g <= 1 || TO_SHOW.isEmpty()) return;
+		long s0 = steps, limit = s0 + (late ? 20_000 : 200_000);
+		GROUP_SEEDS.clear();
+		for (Long2ObjectMap.Entry<long[]> e : TO_SHOW.long2ObjectEntrySet()) {
+			long key = e.getLongKey();
+			int x0 = Keys.sx(key) << 4, y0 = Keys.sy(key) << 4, z0 = Keys.sz(key) << 4;
+			long[] b = e.getValue();
+			for (int w = 0; w < Bits.WORDS; w++) {
+				long word = b[w];
+				while (word != 0) {
+					int i = w << 6 | Long.numberOfTrailingZeros(word);
+					word &= word - 1;
+					int x = x0 + (i & 15), y = y0 + (i >> 8), z = z0 + ((i >> 4) & 15);
+					if (open(m, x, y, z)) {
+						GROUP_SEEDS.add(Keys.pos(x, y, z));
+						continue;
+					}
+					// A wall or floor: the air in front of it.
+					for (int d = 0; d < 6; d++) {
+						int nx = x + DX[d], ny = y + DY[d], nz = z + DZ[d];
+						if (ny >= m.minY && ny <= m.maxY && open(m, nx, ny, nz) && hidden(m, nx, ny, nz) && !isShown(cv, nx, ny, nz)) GROUP_SEEDS.add(Keys.pos(nx, ny, nz));
+					}
+				}
+			}
+		}
+		GROUP_SEEN.clear();
+		for (int k = 0; k < GROUP_SEEDS.size() && steps < limit; k++) {
+			long seed = GROUP_SEEDS.getLong(k);
+			if (!GROUP_SEEN.add(seed)) continue;
+			int sx = Keys.x(seed), sy = Keys.y(seed), sz = Keys.z(seed);
+			int cx = Math.floorDiv(sx, g), cy = Math.floorDiv(sy, g), cz = Math.floorDiv(sz, g);
+			GROUP_QUEUE.clear();
+			GROUP_QUEUE.enqueue(seed);
+			while (!GROUP_QUEUE.isEmpty() && steps < limit) {
+				long a = GROUP_QUEUE.dequeueLong();
+				int x = Keys.x(a), y = Keys.y(a), z = Keys.z(a);
+				steps += 6;
+				if (hidden(m, x, y, z) && !isShown(cv, x, y, z)) {
+					show(cv, x, y, z);
+					groupShown++;
+				}
+				for (int d = 0; d < 6; d++) {
+					int nx = x + DX[d], ny = y + DY[d], nz = z + DZ[d];
+					if (ny < m.minY || ny > m.maxY) continue;
+					if (!open(m, nx, ny, nz)) {
+						if (hidden(m, nx, ny, nz) && !isShown(cv, nx, ny, nz)) {
+							show(cv, nx, ny, nz);
+							groupShown++;
+						}
+						continue;
+					}
+					if (Math.floorDiv(nx, g) != cx || Math.floorDiv(ny, g) != cy || Math.floorDiv(nz, g) != cz) continue;
+					long q = Keys.pos(nx, ny, nz);
+					if (GROUP_SEEN.add(q)) GROUP_QUEUE.enqueue(q);
+				}
+			}
+		}
+		groupUnits += steps - s0;
 	}
 
 	private void flushShow(CaveView cv, CaveMap m) {
