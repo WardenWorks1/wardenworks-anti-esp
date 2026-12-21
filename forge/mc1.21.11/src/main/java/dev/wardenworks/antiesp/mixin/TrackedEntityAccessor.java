@@ -20,6 +20,10 @@ public interface TrackedEntityAccessor {
 	@Invoker("updatePlayer")
 	void wardenworks$updatePlayer(ServerPlayer player);
 
+	/** Takes the entity off this player's client (it's sent again when vanilla next asks). */
+	@Invoker("removePlayer")
+	void wardenworks$removePlayer(ServerPlayer player);
+
 	@Invoker("getEffectiveRange")
 	int wardenworks$effectiveRange();
 }

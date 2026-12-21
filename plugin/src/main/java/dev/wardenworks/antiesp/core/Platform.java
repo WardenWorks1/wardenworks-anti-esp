@@ -22,6 +22,23 @@ public final class Platform {
 		}
 	}
 
+	private static final boolean UNTRACK_EVENT = has("io.papermc.paper.event.player.PlayerUntrackEntityEvent");
+
+	/** Tells other plugins (custom name tags, say) that this player no longer sees that one. Paper only. */
+	static void untracked(Player p, org.bukkit.entity.Entity e) {
+		if (UNTRACK_EVENT) Untrack.call(p, e);
+	}
+
+	/** Only loaded on Paper. */
+	static final class Untrack {
+		private Untrack() {
+		}
+
+		static void call(Player p, org.bukkit.entity.Entity e) {
+			Bukkit.getPluginManager().callEvent(new io.papermc.paper.event.player.PlayerUntrackEntityEvent(p, e));
+		}
+	}
+
 	/** Can this thread read and change this chunk? Always true off Folia (we're on the main thread there). */
 	static boolean owned(World w, int cx, int cz) {
 		return !FOLIA || Folia.owned(w, cx, cz);

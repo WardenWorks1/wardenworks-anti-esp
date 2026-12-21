@@ -22,9 +22,11 @@ import org.bukkit.event.block.BlockBreakEvent;
 import org.bukkit.event.block.BlockDamageAbortEvent;
 import org.bukkit.event.block.BlockDamageEvent;
 import org.bukkit.event.entity.EntityDamageByEntityEvent;
+import org.bukkit.event.player.PlayerFishEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.event.server.PluginDisableEvent;
 import org.bukkit.event.world.WorldUnloadEvent;
 import org.bukkit.plugin.java.JavaPlugin;
 
@@ -61,6 +63,12 @@ public final class AntiEspPlugin extends JavaPlugin implements Listener {
 		}
 	}
 
+	/** Just before this plugin is turned off: once it is, Bukkit no longer lets it show players again. */
+	@EventHandler
+	public void onTurnOff(PluginDisableEvent e) {
+		if (e.getPlugin() == this) AntiEsp.stop();
+	}
+
 	@Override
 	public void onDisable() {
 		AntiEsp.stop();
@@ -91,8 +99,15 @@ public final class AntiEspPlugin extends JavaPlugin implements Listener {
 	public void onDamage(EntityDamageByEntityEvent e) {
 		Entity attacker = e.getDamager();
 		if (attacker instanceof Projectile pr && pr.getShooter() instanceof Entity shooter) attacker = shooter;
+		// Crystals, TNT: whoever set it off.
+		if (e.getDamageSource().getCausingEntity() instanceof Player by) attacker = by;
 		Entity victim = e.getEntity();
 		AntiEsp.hit(attacker instanceof Player p ? p : null, attacker.getEntityId(), victim instanceof Player p ? p : null, victim.getEntityId());
+	}
+
+	@EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+	public void onFish(PlayerFishEvent e) {
+		if (e.getState() == PlayerFishEvent.State.FISHING) AntiEsp.cast(e.getPlayer(), e.getHook());
 	}
 
 	@EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)

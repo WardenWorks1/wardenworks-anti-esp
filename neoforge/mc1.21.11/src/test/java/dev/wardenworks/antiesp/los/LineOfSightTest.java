@@ -179,7 +179,7 @@ class LineOfSightTest {
 		Grid g = new Grid().wall(3, 0, 1, -6, 6); // wall top at y=2, just above the eyes' line to the target
 		LineOfSight.Origins o = eye(0.5, 1.62, 0.5);
 		// camera 4 blocks behind and looking down from above: put it above the wall height
-		LineOfSight.addClipped(o, g, 0.5, 1.62, 0.5, -0.6, 0.8, 0, 4.0);
+		LineOfSight.addClipped(o, g, 0.5, 1.62, 0.5, -0.6, 0.8, 0, 4.0, 0.5);
 		assertFalse(LineOfSight.canSeeEntityBox(o, g, 4.7, 0, 0.2, 5.3, 1.8, 0.8, 2, false));
 		assertTrue(LineOfSight.canSeeEntityBox(o, g, 4.7, 0, 0.2, 5.3, 1.8, 0.8, 2, true));
 	}

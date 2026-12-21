@@ -242,6 +242,8 @@ public final class SelfTest {
 						case "groups" -> groups();
 						case "farLook" -> farLook();
 						case "upkeep" -> upkeep();
+						case "play" -> play();
+						case "performance" -> performance();
 						default -> note("unknown part " + part);
 					}
 				}
@@ -516,6 +518,7 @@ public final class SelfTest {
 			groups();
 			farLook();
 			upkeep();
+			play();
 			fuzzEntities();
 			fuzzBlocks();
 			performance();
@@ -2497,6 +2500,191 @@ public final class SelfTest {
 			return n;
 		}
 
+		/** What players run into in fights and normal play: corners, pearls, crystals, rods, leads, pickups, horns, floating text. */
+		void play() {
+			BlockPos base = at(-400, 0, 400), sealed = base.offset(50, 9, -30);
+			Spy[] s = new Spy[2]; // the one looking, and the other one
+			Entity[] e = new Entity[4]; // item, hook, cow, armor stand
+			int[] k = new int[4];
+			double[] pad = new double[1];
+			then(() -> {
+				for (int cx = (base.getX() - 32) >> 4; cx <= (base.getX() + 144) >> 4; cx++) {
+					for (int cz = (base.getZ() - 64) >> 4; cz <= (base.getZ() + 64) >> 4; cz++) level.getChunk(cx, cz);
+				}
+				BlockState stone = Blocks.STONE.defaultBlockState();
+				quickFill(base.offset(-10, 0, -15), base.offset(120, 24, 45), Blocks.AIR.defaultBlockState());
+				quickFill(base.offset(-10, -1, -45), base.offset(120, -1, 45), stone);
+				quickFill(base.offset(5, 0, -12), base.offset(5, 7, 10), stone); // the wall they fight around
+				quickFill(base.offset(100, 0, 20), base.offset(100, 7, 40), stone); // far away: what's behind it pearls in
+				quickFill(base.offset(12, -3, 38), base.offset(12, -1, 38), stone);
+				quickFill(base.offset(40, 0, -40), base.offset(60, 20, -20), stone);
+				quickFill(sealed.offset(-1, -1, -1), sealed.offset(1, 1, 1), Blocks.AIR.defaultBlockState());
+				pad[0] = AntiEsp.config.entityPadding;
+				AntiEsp.config.entityPadding = 0; // strict: the corner itself, not a bit before it
+				AntiEsp.config.thirdPersonCameras = false;
+				k[0] = k[1] = -1;
+			});
+			sleep(5);
+			then(() -> {
+				s[0] = spy("SpyLook", base.offset(0, 0, 8), -90);
+				s[1] = spy("SpyFoe", base.offset(20, 0, 5), 90);
+			});
+			sleep(40);
+			// Strafing out from behind the wall at sprint speed: they're sent before they come into sight.
+			every(45, age -> {
+				if (k[0] < 0 && s[0].known.contains(id(s[1]))) k[0] = age - 1; // from where they were last tick
+				s[0].moveTo(base.getX() + 0.5, base.getY(), base.getZ() + 8.5 + 0.28 * age, -90, 0);
+				if (k[1] < 0 && Truth.boxVisible(level, s[0].player.getEyePosition(), s[1].player.getBoundingBox())) k[1] = age;
+			});
+			then(() -> check("Fights: strafing round a corner, the enemy is there before they come into sight", k[0] > 0 && k[1] > 0 && k[0] < k[1],
+					"sent at step " + k[0] + ", in sight at step " + k[1]));
+			// Elytra speed straight at the wall from behind it: where they'll be in a moment isn't on this side.
+			then(() -> {
+				place(s[0], base.offset(0, 0, 5), -90);
+				place(s[1], base.offset(20, 0, 5), 90);
+				k[2] = 0;
+			});
+			sleep(40);
+			for (int i = 0; i < 4; i++) {
+				final double off = i * 0.35;
+				every(14, age -> {
+					double x = Math.max(6.35, 20.5 + off - 1.4 * age);
+					s[1].moveTo(base.getX() + x, base.getY(), base.getZ() + 5.5, 90, 0);
+					if (s[0].known.contains(id(s[1]))) k[2]++;
+				});
+				then(() -> place(s[1], base.offset(20, 0, 5), 90));
+				sleep(25);
+				then(() -> {
+					if (s[0].known.contains(id(s[1]))) k[2]++;
+				});
+			}
+			then(() -> check("Fights: someone flying at a wall from behind doesn't show through it", k[2] == 0, k[2] + " ticks shown"));
+			// Someone far away and out of sight pearls in, right in front of them.
+			then(() -> {
+				place(s[0], base.offset(0, 0, 30), -90);
+				k[2] = 0;
+			});
+			for (int i = 0; i < 8; i++) {
+				final int ii = i;
+				then(() -> {
+					place(s[1], base.offset(110, 0, 30), 90);
+					k[3] = -1;
+				});
+				sleep(30 + i);
+				then(() -> {
+					if (s[0].known.contains(id(s[1]))) k[2] = 1000; // should be hidden back there
+					place(s[1], base.offset(8, 0, 30), 90);
+				});
+				every(12, age -> {
+					if (k[3] < 0 && s[0].known.contains(id(s[1]))) k[3] = age;
+				});
+				then(() -> k[2] = Math.max(k[2], k[3] < 0 ? 99 : k[3]));
+			}
+			then(() -> check("Fights: someone who pearls in from far away shows up at once", k[2] <= 0, k[2] + " ticks late at most, 8 times"));
+			// The other one behind the wall; next to it, in sight: an item, their fishing hook and a cow on their lead.
+			then(() -> {
+				AntiEsp.config.entityPadding = pad[0];
+				place(s[0], base.offset(0, 0, 8), -90);
+				place(s[1], base.offset(20, 0, 9), 0);
+				s[1].player.setGameMode(net.minecraft.world.level.GameType.SURVIVAL);
+				s[1].player.setItemInHand(net.minecraft.world.InteractionHand.MAIN_HAND, new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.FISHING_ROD));
+				net.minecraft.world.entity.item.ItemEntity item = new net.minecraft.world.entity.item.ItemEntity(level, base.getX() + 20.5, base.getY(), base.getZ() + 19.5,
+						new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.DIAMOND, 3), 0, 0, 0);
+				item.setNeverPickUp();
+				level.addFreshEntity(item);
+				e[0] = item;
+				Entity cow = EntityType.COW.create(level, EntitySpawnReason.COMMAND);
+				((net.minecraft.world.entity.Mob) cow).setNoAi(true);
+				cow.snapTo(base.getX() + 20.5, base.getY(), base.getZ() + 18.5, 0, 0);
+				level.addFreshEntity(cow);
+				((net.minecraft.world.entity.Leashable) cow).setLeashedTo(s[1].player, true);
+				e[2] = cow;
+			});
+			sleep(35);
+			then(() -> {
+				net.minecraft.world.entity.projectile.FishingHook hook = new net.minecraft.world.entity.projectile.FishingHook(s[1].player, level, 0, 0);
+				hook.setPos(base.getX() + 20.5, base.getY() + 1, base.getZ() + 19.5);
+				hook.setDeltaMovement(Vec3.ZERO);
+				level.addFreshEntity(hook);
+				e[1] = hook;
+			});
+			sleep(5);
+			then(() -> {
+				check("Normal play (setup): the one behind the wall is hidden, the item and the cow aren't",
+						!s[0].known.contains(id(s[1])) && s[0].known.contains(e[0].getId()) && s[0].known.contains(e[2].getId()),
+						s[0].known.contains(id(s[1])) + " " + s[0].known.contains(e[0].getId()) + " " + s[0].known.contains(e[2].getId()));
+				s[0].clearLog();
+				s[1].player.take(e[0], 3);
+				level.playSound(null, s[1].player, net.minecraft.sounds.SoundEvents.GOAT_HORN_SOUND_VARIANTS.get(0).value(), net.minecraft.sounds.SoundSource.RECORDS, 16, 1);
+				check("Normal play: an item someone hidden picks up doesn't fly to you", got(s[0], x -> x instanceof net.minecraft.network.protocol.game.ClientboundTakeItemEntityPacket) == 0, "");
+				check("Normal play: ...and you still hear it", got(s[0], x -> x instanceof net.minecraft.network.protocol.game.ClientboundSoundPacket q
+						&& q.getSound().value() == net.minecraft.sounds.SoundEvents.ITEM_PICKUP) == 1, "");
+				check("Normal play: a goat horn blown out of sight is heard", got(s[0], x -> x instanceof net.minecraft.network.protocol.game.ClientboundSoundPacket q
+						&& q.getSound().value() == net.minecraft.sounds.SoundEvents.GOAT_HORN_SOUND_VARIANTS.get(0).value()) == 1
+						&& got(s[0], x -> x instanceof net.minecraft.network.protocol.game.ClientboundSoundEntityPacket) == 0, "");
+				s[0].clearLog();
+				place(s[1], base.offset(20, 0, 20), 0); // out from behind the wall
+			});
+			sleep(4);
+			then(() -> {
+				int player = -1, hook = -1, lead = -1;
+				for (int i = 0; i < s[0].all.size(); i++) {
+					net.minecraft.network.protocol.Packet<?> x = s[0].all.get(i).packet();
+					if (x instanceof net.minecraft.network.protocol.game.ClientboundAddEntityPacket q && q.getId() == id(s[1])) player = i;
+					if (x instanceof net.minecraft.network.protocol.game.ClientboundAddEntityPacket q && q.getId() == e[1].getId()) hook = i;
+					if (x instanceof net.minecraft.network.protocol.game.ClientboundSetEntityLinkPacket q && q.getSourceId() == e[2].getId() && q.getDestId() == id(s[1])) lead = i;
+				}
+				check("Fights: their fishing line is back when they come out", player >= 0 && hook > player && !e[1].isRemoved(), "player " + player + ", hook " + hook + (e[1].isRemoved() ? ", hook gone" : ""));
+				check("Normal play: so is the lead they hold", player >= 0 && lead > player, "player " + player + ", lead " + lead);
+				for (int i = 0; i < 3; i++) if (e[i] != null) e[i].discard();
+				place(s[1], base.offset(20, 0, 5), 90); // back behind the wall
+			});
+			sleep(100);
+			then(() -> {
+				check("Fights (setup): hidden again behind the wall", !s[0].known.contains(id(s[1])), "");
+				// What a crystal does: hurt by the blast, and the one who set it off is only named as the cause.
+				s[1].player.hurtServer(level, level.damageSources().explosion(null, s[0].player), 1.0F);
+			});
+			waitFor("Fights: whoever you hurt with a crystal shows for a moment, like with a hit", 0, 3, () -> s[0].known.contains(id(s[1])));
+			// Text floating over the floor, made of an armor stand that's down in the floor.
+			then(() -> {
+				net.minecraft.world.entity.decoration.ArmorStand st = new net.minecraft.world.entity.decoration.ArmorStand(level, base.getX() + 12.5, base.getY() - 2.2, base.getZ() + 38.5);
+				st.setInvisible(true);
+				st.setNoGravity(true);
+				st.setCustomName(net.minecraft.network.chat.Component.literal("Welcome"));
+				st.setCustomNameVisible(true);
+				level.addFreshEntity(st);
+				e[3] = st;
+				place(s[0], base.offset(0, 0, 38), -90);
+			});
+			sleep(6);
+			then(() -> {
+				check("Normal play: floating text whose armor stand is in the floor shows", s[0].known.contains(e[3].getId()), "");
+				e[3].discard();
+				place(s[0], base.offset(36, 0, -30), -90);
+			});
+			sleep(40);
+			then(() -> {
+				check("Normal play (setup): the pocket in the rock is hidden", s[0].clientBlock(sealed) != level.getBlockState(sealed), "" + s[0].clientBlock(sealed));
+				s[0].clearLog();
+				level.levelEvent(null, 2001, sealed, Block.getId(Blocks.STONE.defaultBlockState()));
+				check("Normal play: someone mining out of sight is heard, without the particles", got(s[0], x -> x instanceof net.minecraft.network.protocol.game.ClientboundSoundPacket q
+						&& q.getSound().value() == net.minecraft.sounds.SoundEvents.STONE_BREAK) == 1
+						&& got(s[0], x -> x instanceof net.minecraft.network.protocol.game.ClientboundLevelEventPacket) == 0, "");
+				AntiEsp.config.thirdPersonCameras = true;
+				for (Spy x : s) {
+					x.leave();
+					spies.remove(x);
+				}
+			});
+		}
+
+		private int got(Spy s, java.util.function.Predicate<net.minecraft.network.protocol.Packet<?>> what) {
+			int n = 0;
+			for (Spy.Seen x : s.all) if (what.test(x.packet())) n++;
+			return n;
+		}
+
 		/**
 		 * Caves load in patches (caveRevealGroup): seeing part of a cave sends the rest of that same air in the patch, with
 		 * its walls, round corners you can't see past. Another cave in the patch that isn't joined to it stays hidden, and
@@ -3090,6 +3278,7 @@ public final class SelfTest {
 			// counters[viewer][target]
 			int[][][] hiddenRun = new int[1][][], visibleRun = new int[1][][];
 			int[] leaks = new int[1], missed = new int[1], hiddenTicks = new int[1], pairTicks = new int[1], leakExamples = new int[1], missExamples = new int[1];
+			java.util.Map<Integer, Vec3[]> moves = new java.util.HashMap<>(); // per target: last position, last two moves
 			java.util.Map<String, Vec3> lastEye = new java.util.HashMap<>(); // things move one after another in a tick, so sight from here counts too
 			List<String> examples = new ArrayList<>();
 			com.google.gson.JsonArray frames = new com.google.gson.JsonArray();
@@ -3167,6 +3356,11 @@ public final class SelfTest {
 				frame.add("p", pos);
 				frame.add("k", km);
 				frame.add("v", vm);
+				for (int t = 0; t < n; t++) {
+					Vec3 at = walkers.get(t).player.position();
+					Vec3[] mv = moves.get(t);
+					moves.put(t, mv == null ? new Vec3[]{at, Vec3.ZERO, Vec3.ZERO} : new Vec3[]{at, at.subtract(mv[0]), mv[1]});
+				}
 				frames.add(frame);
 				for (int v = 0; v < n; v++) {
 					Spy viewer = walkers.get(v);
@@ -3174,8 +3368,10 @@ public final class SelfTest {
 					for (int t = 0; t < n + mobs.size(); t++) {
 						Entity target = t < n ? walkers.get(t).player : mobs.get(t - n);
 						if (target == viewer.player) continue;
-						double mx = target.getX() - target.xo, my = target.getY() - target.yo, mz = target.getZ() - target.zo;
-						AABB box = target.getBoundingBox().expandTowards(mx * 2, my * 2, mz * 2);
+						// They're looked for where they'll be in 2 ticks (one tick without a move doesn't count as stopping).
+						Vec3[] mv = moves.get(t);
+						AABB box = target.getBoundingBox();
+						if (mv != null) box = box.minmax(target.getBoundingBox().expandTowards(mv[1].scale(2))).minmax(target.getBoundingBox().expandTowards(mv[2].scale(2)));
 						double dist = Math.sqrt(box.distanceToSqr(eye));
 						boolean anyVisible = dist <= AntiEsp.config.alwaysVisibleDistance + 0.5 || Truth.boxVisible(level, eye, box)
 								|| target instanceof net.minecraft.world.entity.player.Player && dist < 64 && tagVisible(level, eye, box);

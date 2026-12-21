@@ -44,6 +44,14 @@ public final class Viewer {
 	record Unknown(int id, Queue<Object> held, long at) {
 	}
 
+	/** A sound tied to an entity the client doesn't have (goat horn, riptide). */
+	record EntitySound(com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerEntitySoundEffect sound) {
+	}
+
+	/** Someone hidden picked something up. */
+	record Pickup(int collector, boolean orb) {
+	}
+
 	/** Entities the client was told to forget. */
 	record Destroyed(int[] ids) {
 	}
@@ -72,6 +80,10 @@ public final class Viewer {
 	/** Entities being sent again on purpose (hide + show): the "remove" that comes with it is dropped. Value: until when. */
 	final ConcurrentHashMap<Integer, Long> retrack = new ConcurrentHashMap<>();
 	final ConcurrentHashMap<UUID, Long> retrackInfo = new ConcurrentHashMap<>();
+	/** Players we're taking off this client ourselves: the "remove" on its way is ours, not the server's. */
+	final Set<Integer> ownRemove = ConcurrentHashMap.newKeySet();
+	/** Experience orbs this client knows of (they sound different when picked up). */
+	final Set<Integer> orbs = ConcurrentHashMap.newKeySet();
 	volatile boolean exemptNow;
 	volatile int selfId = -1;
 	volatile double eyeX, eyeY, eyeZ;
@@ -110,6 +122,7 @@ public final class Viewer {
 		long sig;
 		long checkedAt = Long.MIN_VALUE / 2;
 		boolean lastResult;
+		int looks, lastFine;
 		double lastX, lastY, lastZ;
 		long lastTick;
 		boolean hasLast;
@@ -172,9 +185,48 @@ public final class Viewer {
 	long rehideFrom;
 
 	final LineOfSight.Origins origins = new LineOfSight.Origins();
-	double lastX, lastY, lastZ;
-	boolean hasLast;
+	/** How far this player moved in a tick. */
 	double moveX, moveY, moveZ;
+	private double lastX, lastY, lastZ;
+	private boolean followed, still;
+	/** The tick they were moved somewhere else (pearl, teleport). */
+	long jumpedAt = Long.MIN_VALUE / 2;
+	/** Their fishing hook, while there is one. */
+	@Nullable Entity hook;
+
+	/** Once a tick. Returns true when they were moved somewhere else (pearl, teleport), not just moving. */
+	boolean follow(double x, double y, double z) {
+		double dx = x - lastX, dy = y - lastY, dz = z - lastZ, d2 = dx * dx + dy * dy + dz * dz;
+		boolean first = !followed, jumped = false;
+		followed = true;
+		lastX = x;
+		lastY = y;
+		lastZ = z;
+		if (first || d2 > 5 * 5) {
+			// Nothing moves this fast. Unless they were fast already: then it's two ticks at once, after a gap.
+			jumped = !first;
+			if (first || moveX * moveX + moveY * moveY + moveZ * moveZ < 1.5 * 1.5) moveX = moveY = moveZ = 0;
+			return jumped;
+		}
+		boolean none = d2 < 1e-6;
+		if (none && !still) {
+			still = true; // one tick without news from them isn't standing still yet
+			return false;
+		}
+		still = none;
+		moveX = dx;
+		moveY = dy;
+		moveZ = dz;
+		return false;
+	}
+
+	/** Checks a hidden one now, not when its turn comes. */
+	void checkNow(int id, long tick) {
+		Pair p = pairs.get(id);
+		if (p == null || p.visible || p.nextCheck <= tick) return;
+		pairQueue.remove(p);
+		schedule(p, tick);
+	}
 
 	/** Combat: entity id -> tick, for "keep showing someone you're fighting". */
 	final Int2LongOpenHashMap hurtBy = new Int2LongOpenHashMap(), hurt = new Int2LongOpenHashMap();

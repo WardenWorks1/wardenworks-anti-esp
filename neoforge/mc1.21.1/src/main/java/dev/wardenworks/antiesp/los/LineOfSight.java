@@ -11,8 +11,10 @@ public final class LineOfSight {
 
 	/** Camera positions for one player for one tick. Index 0 is always the eyes. */
 	public static final class Origins {
-		public final double[] xyz = new double[12];
+		public final double[] xyz = new double[15];
 		public int count;
+		/** The first ones: the eyes, and where they'll be in a moment. The rest are the F5 cameras (close by only). */
+		public int main;
 		public long tick = Long.MIN_VALUE;
 
 		public double eyeX() {
@@ -29,6 +31,7 @@ public final class LineOfSight {
 
 		public void clear() {
 			count = 0;
+			main = 0;
 		}
 
 		/** Changes whenever any origin moves, so cached results know when they're stale. */
@@ -51,7 +54,7 @@ public final class LineOfSight {
 		}
 
 		public void add(double x, double y, double z) {
-			if (count >= 4) return;
+			if (count >= 5) return;
 			xyz[count * 3] = x;
 			xyz[count * 3 + 1] = y;
 			xyz[count * 3 + 2] = z;
@@ -59,20 +62,27 @@ public final class LineOfSight {
 		}
 	}
 
+	/** How far (up to max) you get from (x, y, z) in this direction before a block that blocks sight. */
+	public static double free(Raycast.Occluder occ, double x, double y, double z, double dx, double dy, double dz, double max) {
+		double step = 0.25, dist = 0;
+		while (dist < max) {
+			double to = Math.min(max, dist + step);
+			if (occ.occludes(Raycast.floor(x + dx * to), Raycast.floor(y + dy * to), Raycast.floor(z + dz * to))) break;
+			dist = to;
+		}
+		return dist;
+	}
+
 	/**
 	 * Moves from (x,y,z) along (dx,dy,dz) (a unit vector) up to `max` blocks, stopping just before
-	 * the first block that blocks sight, like the F5 camera does. Adds the result as an origin.
+	 * the first block that blocks sight, like the F5 camera does. Adds the result as an origin, unless it's less than
+	 * `min` from the start (no different from the eyes).
 	 */
 	public static void addClipped(Origins o, Raycast.Occluder occ, double x, double y, double z,
-			double dx, double dy, double dz, double max) {
-		double step = 0.25, dist = 0;
-		while (dist + step <= max) {
-			double nx = x + dx * (dist + step), ny = y + dy * (dist + step), nz = z + dz * (dist + step);
-			if (occ.occludes(Raycast.floor(nx), Raycast.floor(ny), Raycast.floor(nz))) break;
-			dist += step;
-		}
-		dist = Math.max(0, dist - 0.2);
-		if (dist < 0.5) return; // no different from the eyes
+			double dx, double dy, double dz, double max, double min) {
+		double dist = free(occ, x, y, z, dx, dy, dz, max);
+		if (dist < max) dist = Math.max(0, dist - 0.2);
+		if (dist < min) return;
 		o.add(x + dx * dist, y + dy * dist, z + dz * dist);
 	}
 
@@ -106,6 +116,13 @@ public final class LineOfSight {
 	public static boolean canSeeEntityBox(Origins o, Raycast.Occluder occ,
 			double minX, double minY, double minZ, double maxX, double maxY, double maxZ,
 			int detail, boolean allOrigins) {
+		return canSeeEntityBox(o, occ, minX, minY, minZ, maxX, maxY, maxZ, detail, allOrigins ? o.count : 1);
+	}
+
+	/** The same, looking from the first `origins` cameras. */
+	public static boolean canSeeEntityBox(Origins o, Raycast.Occluder occ,
+			double minX, double minY, double minZ, double maxX, double maxY, double maxZ,
+			int detail, int origins) {
 		double[] pts = new double[27];
 		int n = 0;
 		double cx = (minX + maxX) / 2, cy = (minY + maxY) / 2, cz = (minZ + maxZ) / 2;
@@ -145,29 +162,27 @@ public final class LineOfSight {
 			// Completely inside solid blocks (stuck in a wall, buried by sand): nobody can see it.
 			if (n == 0) return false;
 		}
-		return anyRay(occ, o, allOrigins ? o.count : 1, pts, n);
+		return anyRay(occ, o, origins, pts, n);
 	}
 
-	/** Grid points on a player's box are at most this far apart, so a strip of them round a corner still gets a point. */
-	private static final double PLAYER_GRID = 0.5;
+	/** Grid points on a box are at most this far apart, so a strip of it round a corner still gets a point. */
+	private static final double GRID = 0.5;
+	/** Something big (a ghast) gets its points further apart instead of more of them. */
+	private static final int MAX_STEPS = 6;
 	/** Half the width of a name tag we look for (a short name is about a block wide). */
 	private static final double TAG_HALF_WIDTH = 0.5;
 
 	/**
-	 * For players. The quick look (center + corners) first, then a grid of points over every face of the box turned
-	 * toward a camera, so a player only partly in sight (round a corner, over a block, through a gap) still counts.
-	 * Then the name tag: a strip from tagBottom to tagTop over the middle, as wide as a short name, facing the camera.
-	 * tagTop <= tagBottom means no name tag. Points inside solid blocks are skipped, so a player fully behind a wall
+	 * The quick look (center + corners, from the first `origins` cameras) first, then a grid of points over every face
+	 * of the box turned toward a camera (the first `fine` ones), so something only partly in sight (round a corner,
+	 * over a block, through a gap) still counts. Points inside solid blocks are skipped, so what's fully behind a wall
 	 * is still hidden.
 	 */
-	public static boolean canSeePlayerBox(Origins o, Raycast.Occluder occ,
-			double minX, double minY, double minZ, double maxX, double maxY, double maxZ,
-			double tagBottom, double tagTop, boolean allOrigins) {
-		if (canSeeEntityBox(o, occ, minX, minY, minZ, maxX, maxY, maxZ, 2, allOrigins)) return true;
-		double cx = (minX + maxX) / 2, cz = (minZ + maxZ) / 2;
+	public static boolean canSeeBox(Origins o, Raycast.Occluder occ,
+			double minX, double minY, double minZ, double maxX, double maxY, double maxZ, int origins, int fine) {
+		if (canSeeEntityBox(o, occ, minX, minY, minZ, maxX, maxY, maxZ, 2, origins)) return true;
 		int nx = steps(maxX - minX), ny = steps(maxY - minY), nz = steps(maxZ - minZ);
-		int origins = allOrigins ? o.count : 1;
-		for (int k = 0; k < origins; k++) {
+		for (int k = 0; k < fine; k++) {
 			double ox = o.xyz[k * 3], oy = o.xyz[k * 3 + 1], oz = o.xyz[k * 3 + 2];
 			// Sides facing the camera (x and z), then the top or the bottom.
 			if (ox < minX && gridFace(occ, ox, oy, oz, 0, minX, minY, maxY, ny, minZ, maxZ, nz)) return true;
@@ -176,16 +191,22 @@ public final class LineOfSight {
 			if (oz > maxZ && gridFace(occ, ox, oy, oz, 2, maxZ, minY, maxY, ny, minX, maxX, nx)) return true;
 			if (oy > maxY && gridFace(occ, ox, oy, oz, 1, maxY, minX, maxX, nx, minZ, maxZ, nz)) return true;
 			if (oy < minY && gridFace(occ, ox, oy, oz, 1, minY, minX, maxX, nx, minZ, maxZ, nz)) return true;
-			if (tagTop > tagBottom) {
-				double dx = cx - ox, dz = cz - oz, len = Math.sqrt(dx * dx + dz * dz);
-				double px = len > 1e-6 ? -dz / len : 1, pz = len > 1e-6 ? dx / len : 0;
-				for (int j = 0; j < 2; j++) {
-					double y = j == 0 ? tagBottom : tagTop;
-					for (int i = -1; i <= 1; i++) {
-						double x = cx + px * TAG_HALF_WIDTH * i, z = cz + pz * TAG_HALF_WIDTH * i;
-						if (inside(occ, x, y, z)) continue;
-						if (Raycast.clear(occ, ox, oy, oz, x, y, z)) return true;
-					}
+		}
+		return false;
+	}
+
+	/** Is a name tag in sight? A strip from `bottom` to `top` over (x, z), as wide as a short name, facing the camera. */
+	public static boolean canSeeTag(Origins o, Raycast.Occluder occ, double cx, double cz, double bottom, double top, int origins) {
+		for (int k = 0; k < origins; k++) {
+			double ox = o.xyz[k * 3], oy = o.xyz[k * 3 + 1], oz = o.xyz[k * 3 + 2];
+			double dx = cx - ox, dz = cz - oz, len = Math.sqrt(dx * dx + dz * dz);
+			double px = len > 1e-6 ? -dz / len : 1, pz = len > 1e-6 ? dx / len : 0;
+			for (int j = 0; j < 2; j++) {
+				double y = j == 0 ? bottom : top;
+				for (int i = -1; i <= 1; i++) {
+					double x = cx + px * TAG_HALF_WIDTH * i, z = cz + pz * TAG_HALF_WIDTH * i;
+					if (inside(occ, x, y, z)) continue;
+					if (Raycast.clear(occ, ox, oy, oz, x, y, z)) return true;
 				}
 			}
 		}
@@ -193,7 +214,7 @@ public final class LineOfSight {
 	}
 
 	private static int steps(double len) {
-		return Math.max(1, (int) Math.ceil(len / PLAYER_GRID - 1e-9));
+		return Math.max(1, Math.min(MAX_STEPS, (int) Math.ceil(len / GRID - 1e-9)));
 	}
 
 	/** A grid on one face: `plane` on `axis`, (a0..a1 in na steps) x (b0..b1 in nb steps) along the face. */
@@ -232,9 +253,15 @@ public final class LineOfSight {
 	public static boolean canSeeBlockBox(Origins o, Raycast.Occluder occ,
 			double minX, double minY, double minZ, double maxX, double maxY, double maxZ,
 			int detail, boolean allOrigins) {
+		return canSeeBlockBox(o, occ, minX, minY, minZ, maxX, maxY, maxZ, detail, allOrigins ? o.count : 1);
+	}
+
+	/** The same, looking from the first `origins` cameras. */
+	public static boolean canSeeBlockBox(Origins o, Raycast.Occluder occ,
+			double minX, double minY, double minZ, double maxX, double maxY, double maxZ,
+			int detail, int origins) {
 		final double out = 0.05;
 		double[] pts = new double[6 * 5 * 3];
-		int origins = allOrigins ? o.count : 1;
 		for (int k = 0; k < origins; k++) {
 			double ox = o.xyz[k * 3], oy = o.xyz[k * 3 + 1], oz = o.xyz[k * 3 + 2];
 			int n = 0;

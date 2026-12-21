@@ -23,10 +23,12 @@ import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerBl
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerBlockChange;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerBlockEntityData;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerChunkData;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerCollectItem;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerDestroyEntities;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerEffect;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerEntityEquipment;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerEntityMetadata;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerEntitySoundEffect;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerMultiBlockChange;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerPlayerInfoRemove;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerSoundEffect;
@@ -88,6 +90,8 @@ public final class PacketHandler extends PacketListenerAbstract {
 				v.blocked.clear();
 				v.playerIds.clear();
 				v.retrack.clear();
+				v.ownRemove.clear();
+				v.orbs.clear();
 				v.shownUuids.clear();
 				v.held.clear();
 				if (type == PacketType.Play.Server.JOIN_GAME) v.waypoints.clear();
@@ -99,7 +103,7 @@ public final class PacketHandler extends PacketListenerAbstract {
 			if (HELD.contains(type)) {
 				hold(event, v, type);
 			} else if (type == PacketType.Play.Server.PARTICLE) {
-				if (v.hasCovered && !v.exemptNow) particles(event, v);
+				if ((v.hasCovered || !v.blocked.isEmpty()) && !v.exemptNow) particles(event, v);
 			} else if (type == PacketType.Play.Server.SPAWN_ENTITY) {
 				spawn(event, v);
 			} else if (type == PacketType.Play.Server.DESTROY_ENTITIES) {
@@ -108,8 +112,13 @@ public final class PacketHandler extends PacketListenerAbstract {
 				infoRemove(event, v);
 			} else if (type == PacketType.Play.Server.WAYPOINT) {
 				if (AntiEsp.locatorBar) waypoint(event, v);
+			} else if (type == PacketType.Play.Server.ENTITY_SOUND_EFFECT) {
+				if (!v.blocked.isEmpty()) entitySound(event, v);
+			} else if (type == PacketType.Play.Server.SPAWN_EXPERIENCE_ORB) {
+				v.orbs.add(peekVarInt(event));
 			} else if (BY_ID.contains(type)) {
 				byId(event, v, type);
+				if (type == PacketType.Play.Server.COLLECT_ITEM && !event.isCancelled() && !v.blocked.isEmpty()) pickup(event, v);
 			} else if (type == PacketType.Play.Server.ENTITY_STATUS || type == PacketType.Play.Server.ATTACH_ENTITY) {
 				if (!v.blocked.isEmpty()) {
 					int eid = peekInt(event);
@@ -168,6 +177,7 @@ public final class PacketHandler extends PacketListenerAbstract {
 			bt = null;
 		}
 		if (bt == EntityType.PLAYER) v.playerIds.add(eid);
+		else if (bt == EntityType.EXPERIENCE_ORB) v.orbs.add(eid);
 		if (eid == v.selfId || !Rules.hideableType(bt)) return;
 		UUID uuid = w.getUUID().orElse(null);
 		if (v.exemptNow || !AntiEsp.config.enabled || AntiEsp.paused) {
@@ -176,7 +186,10 @@ public final class PacketHandler extends PacketListenerAbstract {
 			return;
 		}
 		Byte state = v.net.get(eid);
-		if (state != null && state == Viewer.VISIBLE) return; // shown on purpose
+		if (state != null && state == Viewer.VISIBLE) {
+			v.retrack.remove(eid); // our resend is through: the next "remove" is a real one
+			return; // shown on purpose
+		}
 		Queue<Object> held = new ConcurrentLinkedQueue<>();
 		ByteBufHelper.readerIndex(event.getByteBuf(), start); // reading it above moved this
 		held.add(event.getFullBufferClone());
@@ -208,11 +221,14 @@ public final class PacketHandler extends PacketListenerAbstract {
 			}
 			Byte state = v.net.get(eid);
 			keep[k++] = eid;
-			if (state != null && state == Viewer.HIDDEN) continue; // our own hide: the tick still follows it
+			if (v.ownRemove.remove(eid)) continue; // our own hide: the tick still follows it
+			// Everything but players is hidden through Bukkit, which sends this. For a player it's the server's.
+			if (state != null && state == Viewer.HIDDEN && !v.playerIds.contains(eid)) continue;
 			v.net.remove(eid);
 			v.blocked.remove(eid);
 			v.held.remove(eid);
 			v.playerIds.remove(eid);
+			v.orbs.remove(eid);
 			gone[g++] = eid;
 		}
 		if (g > 0) v.queue.add(new Viewer.Destroyed(java.util.Arrays.copyOf(gone, g)));
@@ -225,7 +241,7 @@ public final class PacketHandler extends PacketListenerAbstract {
 		}
 	}
 
-	/** Hiding a player through Bukkit also takes them off the tab list: that part is dropped. */
+	/** Sending a player again (hide + show through Bukkit) also takes them off the tab list: that part is dropped. */
 	private static void infoRemove(PacketSendEvent event, Viewer v) {
 		if (v.retrackInfo.isEmpty()) return;
 		WrapperPlayServerPlayerInfoRemove w = new WrapperPlayServerPlayerInfoRemove(event);
@@ -298,6 +314,25 @@ public final class PacketHandler extends PacketListenerAbstract {
 		}
 		if (type == PacketType.Play.Server.ENTITY_METADATA) health(event, v);
 		else if (type == PacketType.Play.Server.ENTITY_EQUIPMENT) equipment(event, v);
+	}
+
+	/** Goat horns and riptide are tied to the player: a client that doesn't have that player plays nothing. */
+	private static void entitySound(PacketSendEvent event, Viewer v) {
+		WrapperPlayServerEntitySoundEffect w = new WrapperPlayServerEntitySoundEffect(event);
+		if (!v.blocked.contains(w.getEntityId())) return;
+		event.setCancelled(true);
+		v.queue.add(new Viewer.EntitySound(w));
+	}
+
+	/**
+	 * Someone hidden picked something up. A client that doesn't have that player lets the item fly to its own player,
+	 * as if they got it: only the sound is sent.
+	 */
+	private static void pickup(PacketSendEvent event, Viewer v) {
+		WrapperPlayServerCollectItem w = new WrapperPlayServerCollectItem(event);
+		if (!v.blocked.contains(w.getCollectorEntityId())) return;
+		event.setCancelled(true);
+		v.queue.add(new Viewer.Pickup(w.getCollectorEntityId(), v.orbs.contains(w.getCollectedEntityId())));
 	}
 
 	private static int peekVarInt(PacketSendEvent event) {

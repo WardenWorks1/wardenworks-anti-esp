@@ -24,6 +24,7 @@ public final class ViewerState {
 		long sig;
 		long checkedAt = Long.MIN_VALUE / 2;
 		boolean lastResult;
+		int looks, lastFine;
 
 		Pair(net.minecraft.world.entity.Entity of) {
 			this.of = of;
@@ -86,6 +87,50 @@ public final class ViewerState {
 
 	final LineOfSight.Origins origins = new LineOfSight.Origins();
 
+	/**
+	 * How far this player moved in a tick, from where they were each tick: the game sets a player's "old position" to
+	 * the new one before we get to look at it.
+	 */
+	double moveX, moveY, moveZ;
+	private double lastX, lastY, lastZ;
+	private boolean followed, still;
+	/** Players and mobs that were hidden from this player and just got shown again. */
+	final java.util.ArrayList<net.minecraft.world.entity.Entity> shownAgain = new java.util.ArrayList<>();
+
+	/** Once a tick. Returns true when they were moved somewhere else (pearl, teleport), not just moving. */
+	boolean follow(double x, double y, double z) {
+		double dx = x - lastX, dy = y - lastY, dz = z - lastZ, d2 = dx * dx + dy * dy + dz * dz;
+		boolean first = !followed, jumped = false;
+		followed = true;
+		lastX = x;
+		lastY = y;
+		lastZ = z;
+		if (first || d2 > 5 * 5) {
+			// Nothing moves this fast. Unless they were fast already: then it's two ticks at once, after a gap.
+			jumped = !first;
+			if (first || moveX * moveX + moveY * moveY + moveZ * moveZ < 1.5 * 1.5) moveX = moveY = moveZ = 0;
+			return jumped;
+		}
+		boolean none = d2 < 1e-6;
+		if (none && !still) {
+			still = true; // one tick without news from them isn't standing still yet
+			return false;
+		}
+		still = none;
+		moveX = dx;
+		moveY = dy;
+		moveZ = dz;
+		return false;
+	}
+
+	/** Checks a hidden one now, not when its turn comes. */
+	void checkNow(int id, long tick) {
+		Pair p = pairs.get(id);
+		if (p == null || p.visible || p.nextCheck <= tick) return;
+		pairQueue.remove(p);
+		schedule(p, tick);
+	}
+
 	/** Hidden caves: what this player got as fill, and the air they're in. */
 	final CaveView caves = new CaveView();
 
@@ -136,6 +181,7 @@ public final class ViewerState {
 		if (p.visible == visible) return;
 		p.visible = visible;
 		hiddenEntities += visible ? -1 : 1;
+		if (visible) shownAgain.add(p.of);
 	}
 
 	void removePair(Pair p) {
@@ -211,6 +257,9 @@ public final class ViewerState {
 		shownBlocks.clear();
 		shownExtras.clear();
 		caves.reset();
+		shownAgain.clear();
+		followed = false;
+		moveX = moveY = moveZ = 0;
 		epoch++;
 		origins.tick = Long.MIN_VALUE;
 	}

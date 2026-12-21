@@ -243,6 +243,10 @@ public final class AntiEsp {
 			if (viewer.getLastHurtMob() == le && viewer.tickCount - viewer.getLastHurtMobTimestamp() < config.combatShowTicks) {
 				return true;
 			}
+			// Crystals, TNT, potions: only the one who got hurt remembers who did it.
+			if (le.getLastHurtByMob() == viewer && le.tickCount - le.getLastHurtByMobTimestamp() < config.combatShowTicks) {
+				return true;
+			}
 		}
 		return false;
 	}
@@ -256,6 +260,9 @@ public final class AntiEsp {
 		return false;
 	}
 
+	/** Most blocks a player is looked for ahead of where they are. */
+	private static final double MAX_AHEAD = 12;
+
 	static LineOfSight.Origins origins(ServerPlayer viewer, ViewerState v, WorldOccluder occ) {
 		LineOfSight.Origins o = v.origins;
 		if (o.tick == tick) return o;
@@ -264,18 +271,21 @@ public final class AntiEsp {
 		Vec3 eye = viewer.getEyePosition();
 		o.add(eye.x, eye.y, eye.z);
 		if (config.predictMovement) {
-			double vx = viewer.getX() - viewer.xo, vy = viewer.getY() - viewer.yo, vz = viewer.getZ() - viewer.zo;
+			double vx = v.moveX, vy = v.moveY, vz = v.moveZ;
 			double speed = Math.sqrt(vx * vx + vy * vy + vz * vz);
 			if (speed > 0.03) {
 				int ticks = Math.max(2, Math.min(8, viewer.connection.latency() / 50 + 2));
-				double len = Math.min(speed * ticks, 6.0);
-				LineOfSight.addClipped(o, occ, eye.x, eye.y, eye.z, vx / speed, vy / speed, vz / speed, len);
+				double len = Math.min(speed * ticks, MAX_AHEAD);
+				// Fast (elytra, falling with a mace): halfway there too, or what they pass on the way comes late.
+				if (len > 4) LineOfSight.addClipped(o, occ, eye.x, eye.y, eye.z, vx / speed, vy / speed, vz / speed, len / 2, 0.1);
+				LineOfSight.addClipped(o, occ, eye.x, eye.y, eye.z, vx / speed, vy / speed, vz / speed, len, 0.1);
 			}
 		}
+		o.main = o.count;
 		if (config.thirdPersonCameras) {
 			Vec3 look = viewer.getViewVector(1.0F);
-			LineOfSight.addClipped(o, occ, eye.x, eye.y, eye.z, -look.x, -look.y, -look.z, 4.0);
-			LineOfSight.addClipped(o, occ, eye.x, eye.y, eye.z, look.x, look.y, look.z, 4.0);
+			LineOfSight.addClipped(o, occ, eye.x, eye.y, eye.z, -look.x, -look.y, -look.z, 4.0, 0.5);
+			LineOfSight.addClipped(o, occ, eye.x, eye.y, eye.z, look.x, look.y, look.z, 4.0, 0.5);
 		}
 		return o;
 	}
@@ -283,25 +293,38 @@ public final class AntiEsp {
 	/** Can the player see this entity right now (or is it one they always see)? */
 	static boolean seen(ServerPlayer viewer, ViewerState v, Entity target, WorldOccluder occ) {
 		if (alwaysShowGroup(viewer, target)) return true;
-		return entityLos(origins(viewer, v, occ), occ, entityBox(target), target);
+		return entityLos(origins(viewer, v, occ), occ, entityBox(target, occ), target, 2);
 	}
 
 	/** Same as seen(), but reuses the last answer when neither side moved and no blocks changed in between. */
 	private static boolean seenCached(ServerPlayer viewer, ViewerState v, ViewerState.Pair p, Entity target, WorldOccluder occ) {
 		if (alwaysShowGroup(viewer, target)) return true;
 		LineOfSight.Origins o = origins(viewer, v, occ);
-		AABB box = entityBox(target);
+		AABB box = entityBox(target, occ);
 		long sig = o.signature() * 31 + boxHash(box);
-		if (p.sig == sig && tick - p.checkedAt < MAX_REUSE && !Changes.changedSince(viewer.level(), p.checkedAt,
+		int fine = p.visible ? 2 : fineTurn(target, ++p.looks, viewer.distanceToSqr(target));
+		if (p.sig == sig && (p.lastFine >= fine || p.lastResult) && tick - p.checkedAt < MAX_REUSE && !Changes.changedSince(viewer.level(), p.checkedAt,
 				Math.min(o.min(0), box.minX) - 1, Math.min(o.min(2), box.minZ) - 1, Math.max(o.max(0), box.maxX) + 1, Math.max(o.max(2), box.maxZ) + 1)) {
 			skips++;
 			return p.lastResult;
 		}
-		boolean r = entityLos(o, occ, box, target);
+		boolean r = entityLos(o, occ, box, target, fine);
 		p.sig = sig;
+		p.lastFine = fine;
 		p.checkedAt = tick;
 		p.lastResult = r;
 		return r;
+	}
+
+	/**
+	 * Whether to look at every part of them (the fine look) or only the middle and the corners. The fine one costs far
+	 * more and most of what's checked is behind solid walls, so not every check does it.
+	 * 0 = no, 1 = from the eyes, 2 = from the F5 cameras too (players only).
+	 */
+	private static int fineTurn(Entity e, int looks, double distSq) {
+		int turn = looks + e.getId();
+		if (!(e instanceof net.minecraft.world.entity.player.Player)) return turn % 3 == 0 ? 1 : 0;
+		return turn % 3 == 0 ? 2 : distSq <= 16 * 16 || (turn & 1) == 0 ? 1 : 0;
 	}
 
 	private static long boxHash(AABB b) {
@@ -314,53 +337,82 @@ public final class AntiEsp {
 	}
 
 	/** The box we test: the entity with its riders, a bit of padding, stretched the way it's moving. */
-	private static AABB entityBox(Entity target) {
+	private static AABB entityBox(Entity target, WorldOccluder occ) {
 		Entity root = target.getRootVehicle();
 		AABB box = root.getBoundingBox();
 		if (root != target || !root.getPassengers().isEmpty()) {
 			for (Entity p : root.getIndirectPassengers()) box = box.minmax(p.getBoundingBox());
 		}
-		double mx = target.getX() - target.xo, my = target.getY() - target.yo, mz = target.getZ() - target.zo;
-		if (mx * mx + my * my + mz * mz > 100) mx = my = mz = 0; // teleported, not moving
+		if (target instanceof net.minecraft.world.entity.player.Player pl && (pl.isVisuallySwimming() || pl.isFallFlying())) {
+			// Lying flat, their body is longer than the box the game uses for it. Not so far that it pokes through a wall.
+			Vec3 l = pl.getLookAngle();
+			double n = Math.sqrt(l.x * l.x + l.z * l.z);
+			if (n > 1e-4) box = box.expandTowards(l.x / n * 0.6, 0, l.z / n * 0.6).expandTowards(-l.x / n * 0.6, 0, -l.z / n * 0.6);
+		}
+		double mx, my, mz;
+		ServerPlayer mover = target instanceof ServerPlayer sp ? sp : root.getControllingPassenger() instanceof ServerPlayer driver ? driver : null;
+		if (mover != null) {
+			// Players (and what they ride) move between ticks: the game's own "old position" is no use for them.
+			ViewerState mv = view(mover);
+			mx = mv.moveX;
+			my = mv.moveY;
+			mz = mv.moveZ;
+			// Only as far as they can go: someone flying at a wall isn't on the other side of it.
+			double len = Math.sqrt(mx * mx + my * my + mz * mz) * 2;
+			if (len > 0.03) {
+				double k = LineOfSight.free(occ, mover.getX(), mover.getY() + mover.getBbHeight() / 2, mover.getZ(), mx * 2 / len, my * 2 / len, mz * 2 / len, len) / len;
+				mx *= k;
+				my *= k;
+				mz *= k;
+			}
+		} else {
+			mx = target.getX() - target.xo;
+			my = target.getY() - target.yo;
+			mz = target.getZ() - target.zo;
+			if (mx * mx + my * my + mz * mz > 100) mx = my = mz = 0; // teleported, not moving
+		}
 		return box.inflate(config.entityPadding).expandTowards(mx * 2, my * 2, mz * 2);
 	}
 
-	private static boolean entityLos(LineOfSight.Origins o, WorldOccluder occ, AABB box, Entity target) {
+	private static boolean entityLos(LineOfSight.Origins o, WorldOccluder occ, AABB box, Entity target, int fine) {
 		checks++;
 		double d = LineOfSight.distanceToBox(o.eyeX(), o.eyeY(), o.eyeZ(), box.minX, box.minY, box.minZ, box.maxX, box.maxY, box.maxZ);
 		if (d <= config.alwaysVisibleDistance) return true;
+		// Players from every camera, also a bit further away. The rest close by, and finely only from the eyes.
+		boolean player = target instanceof net.minecraft.world.entity.player.Player;
 		Entity root = target.getRootVehicle();
-		if (root != target || target.isVehicle()) {
-			// Riding together: the same look for each of them, or they'd keep showing and hiding each other.
-			boolean player = false;
-			for (Entity m : root.getSelfAndPassengers().toList()) {
-				if (!(m instanceof net.minecraft.world.entity.player.Player pl)) continue;
-				player = true;
-				if (playerLos(o, occ, box, pl, d)) return true;
-			}
-			if (player) return false;
-		} else if (target instanceof net.minecraft.world.entity.player.Player pl) {
-			return playerLos(o, occ, box, pl, d);
-		}
-		int detail = d <= 16 ? 2 : d <= 48 ? 1 : 0;
-		return LineOfSight.canSeeEntityBox(o, occ, box.minX, box.minY, box.minZ, box.maxX, box.maxY, box.maxZ, detail, d <= 32);
+		boolean group = root != target || target.isVehicle();
+		if (group && !player) for (Entity m : root.getSelfAndPassengers().toList()) player |= m instanceof net.minecraft.world.entity.player.Player;
+		int all = d <= (player ? 48 : 32) ? o.count : o.main;
+		if (LineOfSight.canSeeBox(o, occ, box.minX, box.minY, box.minZ, box.maxX, box.maxY, box.maxZ, all, fine == 0 ? 0 : fine == 2 && player ? all : o.main)) return true;
+		if (!group) return tagInSight(o, occ, target, d, all);
+		// Riding together: the same look for each of them, or they'd keep showing and hiding each other.
+		for (Entity m : root.getSelfAndPassengers().toList()) if (tagInSight(o, occ, m, d, all)) return true;
+		return false;
 	}
 
 	/**
-	 * Players: a finer look, so one only partly in sight stays shown, and their name tag counts too
-	 * (vanilla draws it 0.5 above the head, a bit higher with a score under it, out to 64 blocks, 32 sneaking).
+	 * Name tags count too: vanilla draws them 0.5 above the head, a bit higher with a score under it, out to 64 blocks
+	 * (32 sneaking). Players have one, and so has anything with a name that always shows (text made of armor stands,
+	 * whose stand is often down in the floor).
 	 */
-	private static boolean playerLos(LineOfSight.Origins o, WorldOccluder occ, AABB box, net.minecraft.world.entity.player.Player pl, double d) {
-		double top = pl.getBoundingBox().maxY;
-		boolean tag = !pl.isInvisible() && d < (pl.isDiscrete() ? 32 : 64);
-		return LineOfSight.canSeePlayerBox(o, occ, box.minX, box.minY, box.minZ, box.maxX, box.maxY, box.maxZ,
-				top + 0.5, tag ? top + 0.8 : top + 0.5, d <= 32);
+	private static boolean tagInSight(LineOfSight.Origins o, WorldOccluder occ, Entity e, double d, int origins) {
+		if (d >= (e.isDiscrete() ? 32 : 64)) return false;
+		if (e instanceof net.minecraft.world.entity.player.Player ? e.isInvisible()
+				: !e.isCustomNameVisible() || !e.hasCustomName() || (e.isInvisible() && !(e instanceof net.minecraft.world.entity.decoration.ArmorStand))) return false;
+		double top = e.getBoundingBox().maxY;
+		return LineOfSight.canSeeTag(o, occ, e.getX(), e.getZ(), top + 0.5, top + 0.8, origins);
 	}
 
-	/** Hidden things close by are checked every tick, far ones less often. Visible ones only need checking for the hide delay. */
-	private static int entityInterval(double distSq, boolean visible) {
-		int i = distSq <= 16 * 16 ? 1 : distSq <= 32 * 32 ? 2 : distSq <= 64 * 64 ? 4 : 8;
-		return visible ? Math.max(i, 10) : i;
+	/**
+	 * Ticks until the next check. Hidden: close by every tick, far ones less often, players sooner than the rest.
+	 * In sight they only need checking for the hide delay; just out of sight, often enough to notice them coming back.
+	 */
+	private static int entityInterval(Entity e, double distSq, boolean visible, boolean seen) {
+		boolean player = e instanceof net.minecraft.world.entity.player.Player;
+		if (visible) return seen ? player ? 5 : 10 : player ? 2 : 5;
+		if (player) return distSq <= 32 * 32 ? 1 : distSq <= 64 * 64 ? 2 : 4;
+		return distSq <= 16 * 16 ? 1 : distSq <= 32 * 32 ? 2 : distSq <= 64 * 64 ? 4 : 8;
 	}
 
 	private static void apply(ViewerState v, ViewerState.Pair p, boolean seen) {
@@ -393,7 +445,7 @@ public final class AntiEsp {
 				p.lastSeen = seen ? tick : Long.MIN_VALUE / 4;
 				v.setVisible(p, seen);
 				p.epoch = v.epoch;
-				v.schedule(p, tick + entityInterval(viewer.distanceToSqr(target), seen));
+				v.schedule(p, tick + entityInterval(target, viewer.distanceToSqr(target), seen, seen));
 			} else if (!p.visible && p.epoch != v.epoch) {
 				apply(v, p, seen(viewer, v, target, occluder(viewer.serverLevel())));
 				p.epoch = v.epoch;
@@ -467,6 +519,8 @@ public final class AntiEsp {
 		if (tick % 200 == 0) Changes.prune(tick - MAX_REUSE - 20);
 		for (WorldOccluder occ : OCCLUDERS.values()) occ.reset();
 		List<ServerPlayer> players = s.getPlayerList().getPlayers();
+		JUMPED.clear();
+		for (ServerPlayer p : players) if (view(p).follow(p.getX(), p.getY(), p.getZ())) JUMPED.add(p);
 		try {
 			Teammates.tick(players, tick);
 			Caves.tick(players);
@@ -487,7 +541,10 @@ public final class AntiEsp {
 						if (ex) v.rehide = null;
 						else startRehide(viewer, v);
 					}
+					// Someone who pearled in shows right away.
+					for (ServerPlayer p : JUMPED) if (p != viewer) v.checkNow(p.getId(), tick);
 					if (!outOfTime) outOfTime = tickViewer(viewer, start, budget);
+					if (!v.shownAgain.isEmpty()) relink(viewer, v);
 					flushShown(viewer, v);
 					boolean late = outOfTime || System.nanoTime() - start > budget;
 					Caves.tickViewer(viewer, v, ex, late);
@@ -503,6 +560,30 @@ public final class AntiEsp {
 		lastTickNanos = took;
 		tickNanos[(int) (tick % tickNanos.length)] = took;
 		if (took > maxNanos) maxNanos = took;
+	}
+
+	/** Players who were moved somewhere else this tick (pearls, teleports). */
+	private static final List<ServerPlayer> JUMPED = new java.util.ArrayList<>();
+
+	/**
+	 * Fishing lines and leads of players who were hidden: the client threw the line away when their player went, and
+	 * the lead still hangs on the old one. Both are sent again.
+	 */
+	private static void relink(ServerPlayer viewer, ViewerState v) {
+		it.unimi.dsi.fastutil.ints.Int2ObjectMap<Object> map = ((ChunkMapAccessor) viewer.serverLevel().getChunkSource().chunkMap).wardenworks$entityMap();
+		for (Entity e : v.shownAgain) {
+			if (!(e instanceof net.minecraft.world.entity.player.Player pl) || e.isRemoved() || e.level() != viewer.serverLevel()) continue;
+			if (pl.fishing != null && map.get(pl.fishing.getId()) instanceof TrackedEntityAccessor t && t.wardenworks$seenBy().contains(viewer.connection)) {
+				t.wardenworks$removePlayer(viewer);
+				t.wardenworks$updatePlayer(viewer);
+			}
+			for (Entity on : viewer.serverLevel().getEntities(e, e.getBoundingBox().inflate(16), x -> x instanceof Leashable l && l.getLeashHolder() == e)) {
+				if (map.get(on.getId()) instanceof TrackedEntityAccessor t && t.wardenworks$seenBy().contains(viewer.connection)) {
+					PacketFilter.sendUnfiltered(viewer, new net.minecraft.network.protocol.game.ClientboundSetEntityLinkPacket(on, e));
+				}
+			}
+		}
+		v.shownAgain.clear();
 	}
 
 	/** Chunks sent again per tick per player after spectator ends. */
@@ -651,7 +732,7 @@ public final class AntiEsp {
 			} else if (!p.visible && !e.getPassengers().isEmpty()) {
 				syncGroup(viewer, v, e, p, cma, true); // got a rider while hidden
 			}
-			long next = entityInterval(viewer.distanceToSqr(e), p.visible);
+			long next = entityInterval(e, viewer.distanceToSqr(e), p.visible, seen);
 			// Out of sight but still shown: come back exactly when the hide delay runs out.
 			if (p.visible && !seen) next = Math.max(1, Math.min(next, p.lastSeen + config.hideDelayTicks - tick));
 			v.schedule(p, tick + next);
@@ -749,7 +830,7 @@ public final class AntiEsp {
 		double d = LineOfSight.distanceToBox(o.eyeX(), o.eyeY(), o.eyeZ(), minX, minY, minZ, maxX, maxY, maxZ);
 		// Close by, it's shown unless it's completely buried (x-ray shouldn't find stashes in the walls next to you).
 		if (d <= config.blockAlwaysVisibleDistance && (exposed(occ, pos) || (other != null && exposed(occ, other)))) return true;
-		return LineOfSight.canSeeBlockBox(o, occ, minX, minY, minZ, maxX, maxY, maxZ, d <= 16 ? 2 : 0, d <= 32);
+		return LineOfSight.canSeeBlockBox(o, occ, minX, minY, minZ, maxX, maxY, maxZ, 2, d <= 32 ? o.count : o.main);
 	}
 
 	/** True when at least one side of the block touches something you can see through. */

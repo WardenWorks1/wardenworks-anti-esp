@@ -11,8 +11,10 @@ import net.minecraft.network.PacketSendListener;
 import java.util.ArrayList;
 import java.util.List;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Holder;
 import net.minecraft.core.SectionPos;
 import net.minecraft.core.component.DataComponents;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.game.ClientGamePacketListener;
 import net.minecraft.network.protocol.game.ClientboundBlockDestructionPacket;
@@ -30,12 +32,17 @@ import net.minecraft.network.protocol.game.ClientboundRespawnPacket;
 import net.minecraft.network.protocol.game.ClientboundSectionBlocksUpdatePacket;
 import net.minecraft.network.protocol.game.ClientboundSetEntityDataPacket;
 import net.minecraft.network.protocol.game.ClientboundSetEquipmentPacket;
+import net.minecraft.network.protocol.game.ClientboundSoundEntityPacket;
 import net.minecraft.network.protocol.game.ClientboundSoundPacket;
+import net.minecraft.network.protocol.game.ClientboundTakeItemEntityPacket;
 import net.minecraft.network.syncher.EntityDataSerializers;
 import net.minecraft.network.syncher.SynchedEntityData;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
+import net.minecraft.sounds.SoundEvent;
+import net.minecraft.sounds.SoundEvents;
+import net.minecraft.sounds.SoundSource;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.player.Player;
@@ -135,7 +142,9 @@ public final class PacketFilter {
 		if (packet instanceof ClientboundLightUpdatePacket p) return Caves.maskLight(viewer, p);
 		if (packet instanceof ClientboundBlockEntityDataPacket p) return hiddenBlock(viewer, p.getPos()) ? null : packet;
 		if (packet instanceof ClientboundBlockEventPacket p) return hiddenBlock(viewer, p.getPos()) ? null : packet;
-		if (packet instanceof ClientboundLevelEventPacket p) return !p.isGlobalEvent() && hiddenBlock(viewer, p.getPos()) ? null : packet;
+		if (packet instanceof ClientboundLevelEventPacket p) return !p.isGlobalEvent() && hiddenBlock(viewer, p.getPos()) ? breakSound(viewer, p) : packet;
+		if (packet instanceof ClientboundTakeItemEntityPacket p) return pickup(viewer, p);
+		if (packet instanceof ClientboundSoundEntityPacket p) return entitySound(viewer, p);
 		if (packet instanceof ClientboundLevelParticlesPacket p) {
 			return Caves.covered(viewer, BlockPos.containing(p.getX(), p.getY(), p.getZ())) ? null : packet;
 		}
@@ -222,11 +231,50 @@ public final class PacketFilter {
 			AABB box = new AABB(x - 1.5, y - 2.5, z - 1.5, x + 1.5, y + 1.5, z + 1.5);
 			fuzz = !viewer.serverLevel().getEntities((Entity) null, box, e -> v.isEntityHidden(e.getId())).isEmpty();
 		}
-		if (!fuzz) return p;
+		return fuzz ? soundAt(p.getSound(), p.getSource(), x, y, z, p.getVolume(), p.getPitch(), p.getSeed()) : p;
+	}
+
+	/** The sound of something hidden: from the middle of the grid square it's in. */
+	private static ClientboundSoundPacket soundAt(Holder<SoundEvent> sound, SoundSource source, double x, double y, double z, float volume, float pitch, long seed) {
 		double g = AntiEsp.config.soundGrid;
-		return new ClientboundSoundPacket(p.getSound(), p.getSource(),
-				Math.floor(x / g) * g + g / 2, Math.floor(y / g) * g + g / 2, Math.floor(z / g) * g + g / 2,
-				p.getVolume(), p.getPitch(), p.getSeed());
+		if (AntiEsp.config.fuzzSounds) {
+			x = Math.floor(x / g) * g + g / 2;
+			y = Math.floor(y / g) * g + g / 2;
+			z = Math.floor(z / g) * g + g / 2;
+		}
+		return new ClientboundSoundPacket(sound, source, x, y, z, volume, pitch, seed);
+	}
+
+	/** Goat horns and riptide are tied to the player: a client that doesn't have that player plays nothing. */
+	private static Object entitySound(ServerPlayer viewer, ClientboundSoundEntityPacket p) {
+		if (!AntiEsp.view(viewer).isEntityHidden(p.getId())) return p;
+		Entity e = viewer.serverLevel().getEntity(p.getId());
+		return e == null ? p : soundAt(p.getSound(), p.getSource(), e.getX(), e.getY(), e.getZ(), p.getVolume(), p.getPitch(), p.getSeed());
+	}
+
+	/**
+	 * Someone hidden picked something up. A client that doesn't have that player lets the item fly to its own player,
+	 * as if they got it: only the sound is sent.
+	 */
+	private static Object pickup(ServerPlayer viewer, ClientboundTakeItemEntityPacket p) {
+		if (!AntiEsp.view(viewer).isEntityHidden(p.getPlayerId())) return p;
+		Entity e = viewer.serverLevel().getEntity(p.getItemId());
+		if (e == null) return p;
+		boolean orb = e instanceof net.minecraft.world.entity.ExperienceOrb;
+		net.minecraft.util.RandomSource r = viewer.getRandom();
+		float a = r.nextFloat() - r.nextFloat();
+		return soundAt(BuiltInRegistries.SOUND_EVENT.wrapAsHolder(orb ? SoundEvents.EXPERIENCE_ORB_PICKUP : SoundEvents.ITEM_PICKUP), SoundSource.PLAYERS,
+				e.getX(), e.getY(), e.getZ(), orb ? 0.1F : 0.2F, orb ? a * 0.35F + 0.9F : a * 1.4F + 2.0F, r.nextLong());
+	}
+
+	/** Blocks breaking out of sight are still heard (the packet itself would show the particles too). Other effects are dropped. */
+	private static @Nullable Object breakSound(ServerPlayer viewer, ClientboundLevelEventPacket p) {
+		if (p.getType() != net.minecraft.world.level.block.LevelEvent.PARTICLES_DESTROY_BLOCK) return null;
+		BlockState state = net.minecraft.world.level.block.Block.stateById(p.getData());
+		if (state.isAir()) return null;
+		net.minecraft.world.level.block.SoundType s = state.getSoundType();
+		return soundAt(BuiltInRegistries.SOUND_EVENT.wrapAsHolder(s.getBreakSound()), SoundSource.BLOCKS, p.getPos().getX() + 0.5, p.getPos().getY() + 0.5,
+				p.getPos().getZ() + 0.5, (s.getVolume() + 1) / 2, s.getPitch() * 0.8F, viewer.getRandom().nextLong());
 	}
 
 	private static boolean nearHiddenBlock(ViewerState v, double x, double y, double z) {

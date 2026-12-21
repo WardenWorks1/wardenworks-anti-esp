@@ -5,6 +5,8 @@ import com.github.retrooper.packetevents.manager.server.ServerVersion;
 import com.github.retrooper.packetevents.netty.channel.ChannelHelper;
 import com.github.retrooper.packetevents.protocol.nbt.NBTCompound;
 import com.github.retrooper.packetevents.protocol.player.User;
+import com.github.retrooper.packetevents.protocol.sound.SoundCategory;
+import com.github.retrooper.packetevents.protocol.sound.Sounds;
 import com.github.retrooper.packetevents.protocol.world.chunk.BaseChunk;
 import com.github.retrooper.packetevents.protocol.world.chunk.Column;
 import com.github.retrooper.packetevents.protocol.world.chunk.TileEntity;
@@ -12,24 +14,28 @@ import com.github.retrooper.packetevents.protocol.world.chunk.impl.v_1_18.Chunk_
 import com.github.retrooper.packetevents.protocol.world.chunk.palette.DataPalette;
 import com.github.retrooper.packetevents.protocol.world.chunk.palette.GlobalPalette;
 import com.github.retrooper.packetevents.protocol.world.chunk.palette.Palette;
+import com.github.retrooper.packetevents.protocol.world.states.WrappedBlockState;
 import com.github.retrooper.packetevents.util.Vector3d;
 import com.github.retrooper.packetevents.util.Vector3i;
 import com.github.retrooper.packetevents.wrapper.PacketWrapper;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerAcknowledgeBlockChanges;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerAttachEntity;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerBlockAction;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerBlockBreakAnimation;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerBlockChange;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerBlockEntityData;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerChunkData;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerDestroyEntities;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerEffect;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerEntitySoundEffect;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerMultiBlockChange;
-import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerPlayerInfoRemove;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerSoundEffect;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerUnloadChunk;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerUpdateLight;
 import dev.wardenworks.antiesp.Config;
 import dev.wardenworks.antiesp.los.LineOfSight;
 import dev.wardenworks.antiesp.world.BlockTable;
+import io.github.retrooper.packetevents.util.SpigotConversionUtil;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import java.nio.file.Path;
@@ -47,9 +53,11 @@ import org.bukkit.GameMode;
 import org.bukkit.Location;
 import org.bukkit.World;
 import org.bukkit.entity.AnimalTamer;
+import org.bukkit.entity.ArmorStand;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.LivingEntity;
 import org.bukkit.entity.Player;
+import org.bukkit.entity.Pose;
 import org.bukkit.entity.Tameable;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.scoreboard.Team;
@@ -163,6 +171,17 @@ public final class AntiEsp {
 						}
 					} catch (Throwable t) {
 						problem(t);
+					}
+				}
+				if (!stopping) {
+					for (Viewer.Pair pair : v.pairs.values()) {
+						if (pair.visible || !(pair.entity instanceof Player t) || !t.isValid() || !p.canSee(t)) continue;
+						try {
+							p.hideEntity(pl, t);
+							p.showEntity(pl, t);
+						} catch (Throwable ignored) {
+							// Folia: another region
+						}
 					}
 				}
 				for (UUID u : v.hiddenUuids) {
@@ -339,6 +358,14 @@ public final class AntiEsp {
 		}
 	}
 
+	/** They cast a fishing rod. */
+	public static void cast(Player p, Entity hook) {
+		synchronized (LOCK) {
+			Viewer v = VIEWERS.get(p.getUniqueId());
+			if (v != null) v.hook = hook;
+		}
+	}
+
 	// ---------------------------------------------------------------- every tick
 
 	/** Paper and Spigot: one task on the main thread does everyone. */
@@ -399,12 +426,17 @@ public final class AntiEsp {
 		}
 	}
 
+	/** The last tick anyone was moved somewhere else (pearls, teleports). */
+	private static long lastJump = Long.MIN_VALUE / 2;
+
 	private static void publishEye(Viewer v, Player p) {
 		Location eye = p.getEyeLocation();
 		v.eyeX = eye.getX();
 		v.eyeY = eye.getY();
 		v.eyeZ = eye.getZ();
 		v.eyeWorld = p.getWorld().getUID();
+		Location at = p.getLocation();
+		if (v.follow(at.getX(), at.getY(), at.getZ())) v.jumpedAt = lastJump = tick;
 		v.exemptNow = exempt(p, v);
 		v.hasCovered = !v.caves.covered.isEmpty();
 		if (tick % 200 == 0) {
@@ -447,16 +479,10 @@ public final class AntiEsp {
 					startRehide(v, p);
 				}
 			}
-			Location loc = p.getLocation();
-			if (v.hasLast) {
-				v.moveX = loc.getX() - v.lastX;
-				v.moveY = loc.getY() - v.lastY;
-				v.moveZ = loc.getZ() - v.lastZ;
+			if (tick - lastJump <= 1) {
+				// Someone who pearled in shows right away.
+				for (Viewer o : VIEWERS.values()) if (o != v && tick - o.jumpedAt <= 1) v.checkNow(o.selfId, tick);
 			}
-			v.lastX = loc.getX();
-			v.lastY = loc.getY();
-			v.lastZ = loc.getZ();
-			v.hasLast = true;
 			boolean outOfTime = false;
 			CaveMap m = v.world == null ? null : MAPS.get(v.world);
 			if (m != null && v.world.equals(p.getWorld().getUID())) {
@@ -537,7 +563,6 @@ public final class AntiEsp {
 			if (e == null || pl == null) continue;
 			try {
 				p.showEntity(pl, e);
-				tabListToo(v, p, e);
 			} catch (Throwable ignored) {
 				// gone or in another region
 			}
@@ -553,7 +578,7 @@ public final class AntiEsp {
 				if (pair != null) forget(v, p, pair);
 			}
 		} else if (o instanceof Viewer.Particles w) {
-			if (ex || !Caves.covered(v.caves, m.minSection, w.x(), w.y(), w.z())) {
+			if (ex || (!Caves.covered(v.caves, m.minSection, w.x(), w.y(), w.z()) && !byHiddenPlayer(v, w.x() + 0.5, w.y() + 0.5, w.z() + 0.5))) {
 				ownPackets++;
 				v.ownPackets++;
 				PacketEvents.getAPI().getPlayerManager().sendPacketSilently(p, w.packet());
@@ -605,7 +630,26 @@ public final class AntiEsp {
 			Vector3i at = w.getPosition();
 			if (w.isGlobalEvent() || !hiddenBlock(v, m, at.getX(), at.getY(), at.getZ())) {
 				send(v, p, new WrapperPlayServerEffect(w.getType(), at, w.getData(), w.isGlobalEvent()));
+			} else if (w.getType() == 2001) {
+				breakSound(v, p, at, w.getData());
 			}
+		} else if (o instanceof Viewer.EntitySound es) {
+			var w = es.sound();
+			Viewer.Pair pair = v.pairs.get(w.getEntityId());
+			if (pair == null || pair.entity == null) return;
+			if (pair.visible) {
+				send(v, p, new WrapperPlayServerEntitySoundEffect(w.getSound(), w.getSoundCategory(), w.getEntityId(), w.getVolume(), w.getPitch(), w.getSeed()));
+				return;
+			}
+			Location l = pair.entity.getLocation();
+			send(v, p, new WrapperPlayServerSoundEffect(w.getSound(), w.getSoundCategory(), blur(l.getX(), l.getY(), l.getZ()), w.getVolume(), w.getPitch(), w.getSeed()));
+		} else if (o instanceof Viewer.Pickup w) {
+			Viewer.Pair pair = v.pairs.get(w.collector());
+			if (pair == null || pair.entity == null) return;
+			Location l = pair.entity.getLocation();
+			float r = RANDOM.nextFloat() - RANDOM.nextFloat();
+			send(v, p, new WrapperPlayServerSoundEffect(w.orb() ? Sounds.ENTITY_EXPERIENCE_ORB_PICKUP : Sounds.ENTITY_ITEM_PICKUP, SoundCategory.PLAYER,
+					blur(l.getX(), l.getY(), l.getZ()), w.orb() ? 0.1F : 0.2F, w.orb() ? r * 0.35F + 0.9F : r * 1.4F + 2.0F, RANDOM.nextLong()));
 		} else if (o instanceof WrapperPlayServerAcknowledgeBlockChanges w) {
 			send(v, p, new WrapperPlayServerAcknowledgeBlockChanges(w.getSequence()));
 		} else if (o instanceof WrapperPlayServerBlockBreakAnimation w) {
@@ -622,10 +666,40 @@ public final class AntiEsp {
 
 	/**
 	 * Someone digging went out of sight: the cracks this player was sent are taken off, or they'd stay for 20 seconds.
-	 * Bukkit sends no more of them once the digger is hidden. (The client goes by the id when it removes them, not the spot.)
+	 * (The client goes by the id when it removes them, not the spot.)
 	 */
 	private static void cracksOff(Viewer v, Player p, int id) {
 		if (v.cracks.remove(id)) send(v, p, new WrapperPlayServerBlockBreakAnimation(id, new Vector3i(0, 0, 0), (byte) -1));
+	}
+
+	private static final java.util.Random RANDOM = new java.util.Random();
+
+	/** Blocks breaking out of sight are still heard (the packet itself would show the particles too). */
+	private static void breakSound(Viewer v, Player p, Vector3i at, int blockId) {
+		var data = SpigotConversionUtil.toBukkitBlockData(WrappedBlockState.getByGlobalId(blockId));
+		if (data == null || data.getMaterial().isAir()) return;
+		var g = data.getSoundGroup();
+		Vector3d b = blur(at.getX() + 0.5, at.getY() + 0.5, at.getZ() + 0.5);
+		p.playSound(new Location(p.getWorld(), b.getX(), b.getY(), b.getZ()), g.getBreakSound(), org.bukkit.SoundCategory.BLOCKS, (g.getVolume() + 1) / 2, g.getPitch() * 0.8F);
+	}
+
+	/** Is this at a player who's hidden from them? */
+	private static boolean byHiddenPlayer(Viewer v, double x, double y, double z) {
+		if (v.hiddenEntityCount() == 0) return false;
+		for (Viewer.Pair pair : v.pairs.values()) if (!pair.visible && pair.entity instanceof Player t && near(t, x, y, z)) return true;
+		return false;
+	}
+
+	private static boolean near(Entity e, double x, double y, double z) {
+		Location l = e.getLocation();
+		return Math.abs(l.getX() - x) <= 1.5 && Math.abs(l.getZ() - z) <= 1.5 && l.getY() - y <= 1.5 && y - l.getY() <= 2.5;
+	}
+
+	/** Where something hidden is heard from: the middle of the grid square it's in. */
+	private static Vector3d blur(double x, double y, double z) {
+		if (!config.fuzzSounds) return new Vector3d(x, y, z);
+		double g = config.soundGrid;
+		return new Vector3d(Math.floor(x / g) * g + g / 2, Math.floor(y / g) * g + g / 2, Math.floor(z / g) * g + g / 2);
 	}
 
 	static void send(Viewer v, Player p, PacketWrapper<?> w) {
@@ -641,6 +715,9 @@ public final class AntiEsp {
 
 	// ---------------------------------------------------------------- entities
 
+	/** Most blocks a player is looked for ahead of where they are. */
+	private static final double MAX_AHEAD = 12;
+
 	static LineOfSight.Origins origins(Viewer v, Player p, CaveMap occ) {
 		LineOfSight.Origins o = v.origins;
 		if (o.tick == tick) return o;
@@ -652,16 +729,19 @@ public final class AntiEsp {
 		if (config.predictMovement) {
 			double vx = v.moveX, vy = v.moveY, vz = v.moveZ;
 			double speed = Math.sqrt(vx * vx + vy * vy + vz * vz);
-			if (speed > 0.03 && speed < 10) {
+			if (speed > 0.03) {
 				int ticks = Math.max(2, Math.min(8, p.getPing() / 50 + 2));
-				double len = Math.min(speed * ticks, 6.0);
-				LineOfSight.addClipped(o, occ, ex, ey, ez, vx / speed, vy / speed, vz / speed, len);
+				double len = Math.min(speed * ticks, MAX_AHEAD);
+				// Fast (elytra, falling with a mace): halfway there too, or what they pass on the way comes late.
+				if (len > 4) LineOfSight.addClipped(o, occ, ex, ey, ez, vx / speed, vy / speed, vz / speed, len / 2, 0.1);
+				LineOfSight.addClipped(o, occ, ex, ey, ez, vx / speed, vy / speed, vz / speed, len, 0.1);
 			}
 		}
+		o.main = o.count;
 		if (config.thirdPersonCameras) {
 			Vector look = eyeLoc.getDirection();
-			LineOfSight.addClipped(o, occ, ex, ey, ez, -look.getX(), -look.getY(), -look.getZ(), 4.0);
-			LineOfSight.addClipped(o, occ, ex, ey, ez, look.getX(), look.getY(), look.getZ(), 4.0);
+			LineOfSight.addClipped(o, occ, ex, ey, ez, -look.getX(), -look.getY(), -look.getZ(), 4.0, 0.5);
+			LineOfSight.addClipped(o, occ, ex, ey, ez, look.getX(), look.getY(), look.getZ(), 4.0, 0.5);
 		}
 		return o;
 	}
@@ -729,7 +809,7 @@ public final class AntiEsp {
 	}
 
 	/** The box we test: the entity with its riders, a bit of padding, stretched the way it's moving. */
-	private static BoundingBox entityBox(Viewer.Pair pair, Entity target) {
+	private static BoundingBox entityBox(Viewer.Pair pair, Entity target, CaveMap occ) {
 		Entity root = root(target);
 		BoundingBox box = root.getBoundingBox().clone();
 		for (Entity rider : root.getPassengers()) {
@@ -737,8 +817,26 @@ public final class AntiEsp {
 			for (Entity r2 : rider.getPassengers()) box.union(r2.getBoundingBox());
 		}
 		Location l = target.getLocation();
+		if (target instanceof Player pl && (pl.getPose() == Pose.SWIMMING || pl.getPose() == Pose.FALL_FLYING)) {
+			// Lying flat, their body is longer than the box the game uses for it. Not so far that it pokes through a wall.
+			double yaw = Math.toRadians(l.getYaw()), dx = Math.abs(Math.sin(yaw)) * 0.6, dz = Math.abs(Math.cos(yaw)) * 0.6;
+			box.expand(dx, 0, dz);
+		}
 		double mx = 0, my = 0, mz = 0;
-		if (pair.hasLast) {
+		Viewer mover = target instanceof Player ? VIEWERS.get(target.getUniqueId()) : null;
+		if (mover != null) {
+			mx = mover.moveX;
+			my = mover.moveY;
+			mz = mover.moveZ;
+			// Only as far as they can go: someone flying at a wall isn't on the other side of it.
+			double len = Math.sqrt(mx * mx + my * my + mz * mz) * 2;
+			if (len > 0.03) {
+				double k = LineOfSight.free(occ, l.getX(), l.getY() + target.getHeight() / 2, l.getZ(), mx * 2 / len, my * 2 / len, mz * 2 / len, len) / len;
+				mx *= k;
+				my *= k;
+				mz *= k;
+			}
+		} else if (pair.hasLast) {
 			mx = l.getX() - pair.lastX;
 			my = l.getY() - pair.lastY;
 			mz = l.getZ() - pair.lastZ;
@@ -758,6 +856,17 @@ public final class AntiEsp {
 		return box;
 	}
 
+	/**
+	 * Whether to look at every part of them (the fine look) or only the middle and the corners. The fine one costs far
+	 * more and most of what's checked is behind solid walls, so not every check does it.
+	 * 0 = no, 1 = from the eyes, 2 = from the F5 cameras too (players only).
+	 */
+	private static int fineTurn(Entity e, int looks, double distSq) {
+		int turn = looks + e.getEntityId();
+		if (!(e instanceof Player)) return turn % 3 == 0 ? 1 : 0;
+		return turn % 3 == 0 ? 2 : distSq <= 16 * 16 || (turn & 1) == 0 ? 1 : 0;
+	}
+
 	private static long boxHash(BoundingBox b) {
 		long h = Double.doubleToLongBits(b.getMinX());
 		h = h * 1_000_003L ^ Double.doubleToLongBits(b.getMinY());
@@ -767,62 +876,71 @@ public final class AntiEsp {
 		return h * 1_000_003L ^ Double.doubleToLongBits(b.getMaxZ());
 	}
 
-	private static boolean entityLos(LineOfSight.Origins o, CaveMap occ, BoundingBox b, Entity target) {
+	private static boolean entityLos(LineOfSight.Origins o, CaveMap occ, BoundingBox b, Entity target, int fine) {
 		checks++;
 		double d = LineOfSight.distanceToBox(o.eyeX(), o.eyeY(), o.eyeZ(), b.getMinX(), b.getMinY(), b.getMinZ(), b.getMaxX(), b.getMaxY(), b.getMaxZ());
 		if (d <= config.alwaysVisibleDistance) return true;
+		// Players from every camera, also a bit further away. The rest close by, and finely only from the eyes.
+		boolean player = target instanceof Player;
 		Entity root = root(target);
+		List<Entity> group = null;
 		if (root != target || !target.getPassengers().isEmpty()) {
-			// Riding together: the same look for each of them, or a player would be shown without what they ride.
-			boolean player = false;
-			List<Entity> group = new ArrayList<>();
+			group = new ArrayList<>();
 			riders(root, group);
-			for (Entity m : group) {
-				if (!(m instanceof Player pl)) continue;
-				player = true;
-				if (playerLos(o, occ, b, pl, d)) return true;
-			}
-			if (player) return false;
-		} else if (target instanceof Player pl) {
-			return playerLos(o, occ, b, pl, d);
+			for (Entity m : group) player |= m instanceof Player;
 		}
-		int detail = d <= 16 ? 2 : d <= 48 ? 1 : 0;
-		return LineOfSight.canSeeEntityBox(o, occ, b.getMinX(), b.getMinY(), b.getMinZ(), b.getMaxX(), b.getMaxY(), b.getMaxZ(), detail, d <= 32);
+		int all = d <= (player ? 48 : 32) ? o.count : o.main;
+		if (LineOfSight.canSeeBox(o, occ, b.getMinX(), b.getMinY(), b.getMinZ(), b.getMaxX(), b.getMaxY(), b.getMaxZ(), all, fine == 0 ? 0 : fine == 2 && player ? all : o.main)) return true;
+		if (group == null) return tagInSight(o, occ, target, d, all);
+		// Riding together: the same look for each of them, or a player would be shown without what they ride.
+		for (Entity m : group) if (tagInSight(o, occ, m, d, all)) return true;
+		return false;
 	}
 
 	/**
-	 * Players: a finer look, so one only partly in sight stays shown, and their name tag counts too
-	 * (vanilla draws it 0.5 above the head, a bit higher with a score under it, out to 64 blocks, 32 sneaking).
+	 * Name tags count too: vanilla draws them 0.5 above the head, a bit higher with a score under it, out to 64 blocks
+	 * (32 sneaking). Players have one, and so has anything with a name that always shows (text made of armor stands,
+	 * whose stand is often down in the floor).
 	 */
-	private static boolean playerLos(LineOfSight.Origins o, CaveMap occ, BoundingBox b, Player pl, double d) {
-		double top = pl.getBoundingBox().getMaxY();
-		boolean tag = !pl.isInvisible() && d < (pl.isSneaking() ? 32 : 64);
-		return LineOfSight.canSeePlayerBox(o, occ, b.getMinX(), b.getMinY(), b.getMinZ(), b.getMaxX(), b.getMaxY(), b.getMaxZ(),
-				top + 0.5, tag ? top + 0.8 : top + 0.5, d <= 32);
+	private static boolean tagInSight(LineOfSight.Origins o, CaveMap occ, Entity e, double d, int origins) {
+		if (d >= (e instanceof Player pl && pl.isSneaking() ? 32 : 64)) return false;
+		if (e instanceof Player pl ? pl.isInvisible()
+				: !e.isCustomNameVisible() || e.getCustomName() == null || (e instanceof LivingEntity le && le.isInvisible() && !(e instanceof ArmorStand))) return false;
+		double top = e.getBoundingBox().getMaxY();
+		Location l = e.getLocation();
+		return LineOfSight.canSeeTag(o, occ, l.getX(), l.getZ(), top + 0.5, top + 0.8, origins);
 	}
 
 	/** Can the player see this entity, reusing the last answer when neither side moved and no blocks changed. */
 	private static boolean seen(Viewer v, Player p, Viewer.Pair pair, Entity target, CaveMap occ) {
 		if (alwaysShowGroup(v, p, target)) return true;
 		LineOfSight.Origins o = origins(v, p, occ);
-		BoundingBox box = entityBox(pair, target);
+		BoundingBox box = entityBox(pair, target, occ);
 		long sig = o.signature() * 31 + boxHash(box);
-		if (pair.sig == sig && tick - pair.checkedAt < MAX_REUSE && !occ.changes.changedSince(pair.checkedAt,
+		int fine = pair.visible ? 2 : fineTurn(target, ++pair.looks, target.getLocation().distanceSquared(p.getLocation()));
+		if (pair.sig == sig && (pair.lastFine >= fine || pair.lastResult) && tick - pair.checkedAt < MAX_REUSE && !occ.changes.changedSince(pair.checkedAt,
 				Math.min(o.min(0), box.getMinX()) - 1, Math.min(o.min(2), box.getMinZ()) - 1,
 				Math.max(o.max(0), box.getMaxX()) + 1, Math.max(o.max(2), box.getMaxZ()) + 1)) {
 			skips++;
 			return pair.lastResult;
 		}
-		boolean r = entityLos(o, occ, box, target);
+		boolean r = entityLos(o, occ, box, target, fine);
 		pair.sig = sig;
+		pair.lastFine = fine;
 		pair.checkedAt = tick;
 		pair.lastResult = r;
 		return r;
 	}
 
-	private static int entityInterval(double distSq, boolean visible) {
-		int i = distSq <= 16 * 16 ? 1 : distSq <= 32 * 32 ? 2 : distSq <= 64 * 64 ? 4 : 8;
-		return visible ? Math.max(i, 10) : i;
+	/**
+	 * Ticks until the next check. Hidden: close by every tick, far ones less often, players sooner than the rest.
+	 * In sight they only need checking for the hide delay; just out of sight, often enough to notice them coming back.
+	 */
+	private static int entityInterval(Entity e, double distSq, boolean visible, boolean seen) {
+		boolean player = e instanceof Player;
+		if (visible) return seen ? player ? 5 : 10 : player ? 2 : 5;
+		if (player) return distSq <= 32 * 32 ? 1 : distSq <= 64 * 64 ? 2 : 4;
+		return distSq <= 16 * 16 ? 1 : distSq <= 32 * 32 ? 2 : distSq <= 64 * 64 ? 4 : 8;
 	}
 
 	private static void hide(Viewer v, Player p, Entity e) {
@@ -836,7 +954,10 @@ public final class AntiEsp {
 		}
 		PacketHandler.setState(v, e.getEntityId(), Viewer.HIDDEN);
 		v.shownUuids.remove(e.getUniqueId());
-		if (e instanceof Player && p.canSee(e)) v.retrackInfo.put(e.getUniqueId(), System.currentTimeMillis() + 5000);
+		if (e instanceof Player) {
+			hidePlayer(v, p, pl, e);
+			return;
+		}
 		v.hiddenUuids.add(e.getUniqueId());
 		try {
 			p.hideEntity(pl, e);
@@ -852,9 +973,60 @@ public final class AntiEsp {
 		}
 	}
 
+	/**
+	 * Players are only kept off the client, not hidden through Bukkit: that one also mutes them (footsteps, placing and
+	 * breaking blocks), and to other plugins they'd be gone (/msg, /tpa, tab completion). Every packet about them is
+	 * dropped by PacketHandler. Other plugins get the "remove" and the event they'd get from Bukkit, so things they put
+	 * on a player (a name tag of their own) go too.
+	 */
+	private static void hidePlayer(Viewer v, Player p, Plugin pl, Entity e) {
+		User u = v.user;
+		if (u != null) {
+			v.ownRemove.add(e.getEntityId());
+			ownPackets++;
+			v.ownPackets++;
+			u.sendPacket(new WrapperPlayServerDestroyEntities(e.getEntityId()));
+		}
+		cracksOff(v, p, e.getEntityId());
+		hideRiders(v, p, pl, e, e.getUniqueId());
+		try {
+			Platform.untracked(p, e);
+		} catch (Throwable t) {
+			problem(t);
+		}
+	}
+
+	/**
+	 * Fishing lines and leads of a player who was hidden: the client threw the line away when their player went, and
+	 * the lead still hangs on the old one. Both are sent again.
+	 */
+	private static void relink(Viewer v, Player p, Plugin pl, Player shown) {
+		try {
+			Viewer t = VIEWERS.get(shown.getUniqueId());
+			Entity hook = t == null ? null : t.hook;
+			if (hook != null && !hook.isValid()) t.hook = hook = null;
+			if (hook != null && hook.getWorld() == p.getWorld() && p.canSee(hook)) {
+				p.hideEntity(pl, hook);
+				p.showEntity(pl, hook);
+			}
+			for (Entity on : shown.getNearbyEntities(16, 16, 16)) {
+				if (on instanceof LivingEntity le && le.isLeashed() && shown.equals(le.getLeashHolder()) && !v.isEntityHidden(on.getEntityId())) {
+					send(v, p, new WrapperPlayServerAttachEntity(on.getEntityId(), shown.getEntityId(), true));
+				}
+			}
+		} catch (Throwable ignored) {
+			// Folia: another region
+		}
+	}
+
 	private static void show(Viewer v, Player p, Entity e) {
 		Plugin pl = plugin;
 		if (pl == null) return;
+		if (e instanceof Player t) {
+			resend(v, p, e);
+			relink(v, p, pl, t);
+			return;
+		}
 		PacketHandler.setState(v, e.getEntityId(), Viewer.VISIBLE);
 		v.shownUuids.add(e.getUniqueId());
 		v.hiddenUuids.remove(e.getUniqueId());
@@ -878,15 +1050,6 @@ public final class AntiEsp {
 		v.shownUuids.remove(e.getUniqueId());
 		Viewer.Pair pair = v.pairs.get(id);
 		if (pair != null) v.removePair(pair);
-		tabListToo(v, p, e);
-	}
-
-	/**
-	 * Bukkit takes a player off the tab list when the first plugin hides them, and when that's us it's dropped (see
-	 * PacketHandler.infoRemove). Still hidden by another plugin once we're done: they go off the list now.
-	 */
-	private static void tabListToo(Viewer v, Player p, Entity e) {
-		if (e instanceof Player && !p.canSee(e)) send(v, p, new WrapperPlayServerPlayerInfoRemove(e.getUniqueId()));
 	}
 
 	/**
@@ -1043,7 +1206,7 @@ public final class AntiEsp {
 			if (s) resend(v, p, e);
 			else hide(v, p, e);
 		}
-		v.schedule(pair, tick + entityInterval(e.getLocation().distanceSquared(p.getLocation()), pair.visible));
+		v.schedule(pair, tick + entityInterval(e, e.getLocation().distanceSquared(p.getLocation()), pair.visible, pair.visible));
 	}
 
 	/** Most ticks an entity waits for the chunks up to it. */
@@ -1186,7 +1349,7 @@ public final class AntiEsp {
 				if (!v.riders.isEmpty()) freeRiders(v, p, plugin, e);
 				if (!e.getPassengers().isEmpty()) hideRiders(v, p, plugin, e, e.getUniqueId()); // got on while it was hidden
 			}
-			long next = entityInterval(el.distanceSquared(here), pair.visible);
+			long next = entityInterval(e, el.distanceSquared(here), pair.visible, s);
 			if (pair.visible && !s) next = Math.max(1, Math.min(next, pair.lastSeen + config.hideDelayTicks - tick));
 			v.schedule(pair, tick + next);
 		}
@@ -1232,7 +1395,6 @@ public final class AntiEsp {
 			if (v.hiddenUuids.remove(e.getUniqueId()) && plugin != null) {
 				try {
 					p.showEntity(plugin, e);
-					tabListToo(v, p, e);
 				} catch (Throwable ignored) {
 					// gone
 				}
@@ -1293,7 +1455,7 @@ public final class AntiEsp {
 				&& (exposed(occ, x, y, z) || (other != null && exposed(occ, x + other[0], y, z + other[1])))) {
 			return true;
 		}
-		return LineOfSight.canSeeBlockBox(o, occ, minX, minY, minZ, maxX, maxY, maxZ, d <= 16 ? 2 : 0, d <= 32);
+		return LineOfSight.canSeeBlockBox(o, occ, minX, minY, minZ, maxX, maxY, maxZ, 2, d <= 32 ? o.count : o.main);
 	}
 
 	private static final int[][] DIRS = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
@@ -1561,16 +1723,14 @@ public final class AntiEsp {
 		if (!fuzz && v.hiddenEntityCount() > 0) {
 			for (Viewer.Pair pair : v.pairs.values()) {
 				if (pair.visible || pair.entity == null) continue;
-				Location l = pair.entity.getLocation();
-				if (Math.abs(l.getX() - x) <= 1.5 && Math.abs(l.getZ() - z) <= 1.5 && l.getY() - y <= 1.5 && y - l.getY() <= 2.5) {
+				if (near(pair.entity, x, y, z)) {
 					fuzz = true;
 					break;
 				}
 			}
 		}
 		if (!fuzz) return at;
-		double g = config.soundGrid;
-		return new Vector3d(Math.floor(x / g) * g + g / 2, Math.floor(y / g) * g + g / 2, Math.floor(z / g) * g + g / 2);
+		return blur(x, y, z);
 	}
 
 	// ---------------------------------------------------------------- stats
