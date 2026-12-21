@@ -439,11 +439,16 @@ final class CaveSight {
 		cv.lookAgain = false;
 		cv.opened.clear();
 		cv.confirmed.clear();
-		// The far look gets what's left (and always a little, so it gets done even on busy ticks).
-		run(cv, m, f, late ? LATE_BUDGET : Math.max(FAR_MIN, BUDGET - used));
-		// Long range, out to their view distance: lines from the eye. What they find goes out this tick.
+		// The far look gets what's left (and always a little, so it gets done even on busy ticks). In a cave the lines
+		// from the eye (below) do far away for much less: then they get most of it.
+		boolean cave = cv.rays.active;
+		int farUsed = run(cv, m, f, late ? LATE_BUDGET : cave ? FAR_MIN : Math.max(FAR_MIN, BUDGET - used));
+		int spare = late || !cave ? 0 : Math.max(0, BUDGET - used - farUsed);
+		// Long range, out to their view distance: lines from the eye, where they're looking first. What they find goes
+		// out this tick.
 		int shownBefore = cv.shownCount;
-		rays(p, cv, m, eye, changed, late);
+		aim(p, cv, m, eye, changed, late);
+		rays(p, cv, m, eye, changed, late, spare);
 		if (cv.shownCount != shownBefore) cv.urgent = true;
 		// Standing still with nothing else to do: the fine look, for slivers the quick lines missed.
 		if (!nearStart && !late && !n.active && !f.active && ++cv.stillTicks >= FINE_WAIT) {
@@ -575,8 +580,8 @@ final class CaveSight {
 		long key = SectionPos.asLong(x >> 4, y >> 4, z >> 4);
 		long[] vb = n.visited.get(key);
 		boolean vis = vb != null && Bits.get(vb, Bits.index(x, y, z));
-		return String.format(java.util.Locale.ROOT, "hidden=%s open=%s shown=%s visitedNear=%s seesNow=%s seesFromNear=%s nearEye=(%.2f,%.2f,%.2f)",
-				hidden(m, x, y, z), open(m, x, y, z), isShown(cv, x, y, z), vis,
+		return String.format(java.util.Locale.ROOT, "hidden=%s open=%s shown=%s visitedNear=%s solidSeen=%s miss=%s seesNow=%s seesFromNear=%s nearEye=(%.2f,%.2f,%.2f)",
+				hidden(m, x, y, z), open(m, x, y, z), isShown(cv, x, y, z), vis, seesSolid(m, eye.x, eye.y, eye.z, x, y, z), cv.rays.misses.contains(BlockPos.asLong(x, y, z)),
 				seesOpen(m, eye.x, eye.y, eye.z, x, y, z, false), seesOpen(m, n.ex, n.ey, n.ez, x, y, z, false), n.ex, n.ey, n.ez);
 	}
 
@@ -800,41 +805,227 @@ final class CaveSight {
 	 * blocks and stops at the first solid one: the hidden blocks it passes and the one it stops at are in sight, and sent.
 	 * A line splits in four once lines are more than RAY_GAP blocks apart, so every block in sight out there gets one,
 	 * and a big open cave costs about a step per block of it (the close and far looks give each block its own lines,
-	 * which is far more work per block far away). Only cast from hidden air (a cave): above ground most lines would be sky.
+	 * which is far more work per block far away).
+	 *
+	 * Lines that land on a floor or wall at a low angle (a lava lake seen from its shore) are far apart where they land:
+	 * the blocks around where a line lands are checked too (each with its own lines from the eye, see spread()).
+	 * The way the player is looking goes first, picked again every tick: what's on their screen turns real first.
+	 * Only cast from hidden air (a cave): above ground most lines would be sky.
 	 */
 	static final double RAY_GAP = 0.8;
 	/** A new cast once the eye moved this far since the last one started; a running one is dropped past RAY_RESTART. */
-	static final double RAY_MOVE = 6, RAY_RESTART = 12;
+	static final double RAY_MOVE = 3, RAY_RESTART = 12;
 	/** Steps per player per tick (and when Anti-ESP is out of time this tick). */
 	static final int RAY_BUDGET = 200_000, RAY_LATE_BUDGET = 6_000;
 	/** A line gives up after this many see-through blocks in a row that aren't hidden (it's left the caves). */
 	static final int RAY_OPEN_RUN = 24;
+	/** Most blocks kept per player as just out of sight (see Rays.misses). */
+	static final int MISS_MAX = 4096;
+	/** Most blocks around where a line lands that are looked at (in each direction, along the floor or wall). */
+	static final int SPREAD_MAX = 12;
+	/** Cells per side of a cube face the lines start in: each cell is done on its own, the one looked at first. */
+	private static final int CELLS = 4, STACKS = 6 * CELLS * CELLS;
+	/** Middle of each start cell, as a direction from the eye. */
+	private static final double[][] CELL_DIR = new double[STACKS][];
 
-	public static long rayCasts, rayUnits;
+	static {
+		for (int f = 0; f < 6; f++) {
+			for (int i = 0; i < CELLS; i++) {
+				for (int j = 0; j < CELLS; j++) {
+					double u = -1 + (i + 0.5) * 2.0 / CELLS, v = -1 + (j + 0.5) * 2.0 / CELLS, s = (f & 1) == 0 ? 1 : -1;
+					int axis = f >> 1;
+					double dx = axis == 0 ? s : axis == 1 ? v : u, dy = axis == 0 ? u : axis == 1 ? s : v, dz = axis == 0 ? v : axis == 1 ? u : s;
+					double len = Math.sqrt(dx * dx + dy * dy + dz * dz);
+					CELL_DIR[(f * CELLS + i) * CELLS + j] = new double[] {dx / len, dy / len, dz / len};
+				}
+			}
+		}
+	}
+
+	public static long rayCasts, rayUnits, spreadShown, backUnits, spreadUnits, aimUnits, missUnits;
 
 	/** One cast of lines, per player. */
 	static final class Rays {
 		boolean active, done, pending;
 		double ex, ey, ez, maxDist;
+		/** The cube face the aim cone's lines start on (see aim()). */
+		int face;
+		/** This is the aim cone. */
+		final boolean aim;
+		/**
+		 * Blocks that were looked at around where lines landed but weren't in sight (just behind something): the edge of
+		 * what's hidden behind a bump or a pillar. Looked at again at each new cast, so what comes out from behind as
+		 * they move shows (and what's next to it, see spread()). Oldest dropped past MISS_MAX.
+		 */
+		final it.unimi.dsi.fastutil.longs.LongLinkedOpenHashSet misses = new it.unimi.dsi.fastutil.longs.LongLinkedOpenHashSet();
 		/** At most one go a tick (a break looks again at once, and fast mining could stack them). */
 		long tick = -1;
-		/** Lines still to walk, five numbers each: face, u, v, size (on the face), distance to start from. */
-		final it.unimi.dsi.fastutil.doubles.DoubleArrayList stack = new it.unimi.dsi.fastutil.doubles.DoubleArrayList();
+		/** Lines still to walk, per start cell, four numbers each: u, v, size (on the face), distance to start from. */
+		final it.unimi.dsi.fastutil.doubles.DoubleArrayList[] stacks = new it.unimi.dsi.fastutil.doubles.DoubleArrayList[STACKS];
+		/** Blocks around where lines landed, still to look at (see spread()), and how far on from each they may go. */
+		final Pass spread = new Pass(false);
+		final it.unimi.dsi.fastutil.ints.IntArrayFIFOQueue spreadLeft = new it.unimi.dsi.fastutil.ints.IntArrayFIFOQueue();
+
+		Rays(boolean aim) {
+			this.aim = aim;
+			for (int k = 0; k < STACKS; k++) stacks[k] = new it.unimi.dsi.fastutil.doubles.DoubleArrayList();
+		}
+
+		boolean empty() {
+			for (var st : stacks) if (!st.isEmpty()) return false;
+			return spread.queue.isEmpty();
+		}
+
+		void clearWork() {
+			for (var st : stacks) {
+				st.clear();
+				if (st.elements().length > 4096) st.trim();
+			}
+			boolean big = spread.visitedCount > 4096;
+			spread.clear();
+			spreadLeft.clear();
+			if (big) spreadLeft.trim();
+		}
 
 		void stop() {
 			active = false;
 			done = false;
 			pending = false;
-			stack.clear();
-			if (stack.elements().length > 4096) stack.trim();
+			clearWork();
+			misses.clear();
+			misses.trim();
 		}
 
 		long memoryBytes() {
-			return 64 + 8L * stack.elements().length;
+			long b = 64 + spread.memoryBytes() + 4L * spreadLeft.size() + 24L * misses.size();
+			for (var st : stacks) b += 24 + 8L * st.elements().length;
+			return b;
 		}
 	}
 
-	private static void rays(ServerPlayer p, CaveView cv, CaveMap m, Vec3 eye, boolean changed, boolean late) {
+	/** Start cells in the order they're done this tick (the ones nearest the look first). */
+	private static final int[] ORDER = new int[STACKS];
+	private static final double[] ORDER_DOT = new double[STACKS];
+
+	/** Half the width of the aim cone (see aim()), on a cube face (about 12 degrees), and its work per tick. */
+	static final double AIM_HALF = 0.21;
+	static final int AIM_BUDGET = 40_000, AIM_LATE_BUDGET = 10_000;
+
+	static double viewDistance(ServerPlayer p) {
+		int vd = ((dev.wardenworks.antiesp.mixin.ChunkMapAccessor) Compat.level(p).getChunkSource().chunkMap).wardenworks$viewDistance(p);
+		return Mth.clamp(vd * 16, 64, 512);
+	}
+
+	/**
+	 * Where they're looking, now: a small cone of lines (about 24 degrees wide) round their crosshair, from where they are
+	 * this tick. Cast again each time they turn or move, so the block they look at is real the same tick, wherever the
+	 * full cast (which starts from where they were) has got to.
+	 */
+	private static void aim(ServerPlayer p, CaveView cv, CaveMap m, Vec3 eye, boolean changed, boolean late) {
+		Rays r = cv.aim;
+		long now = AntiEsp.tickNumber();
+		if (r.tick == now) return;
+		r.tick = now;
+		Vec3 look = p.getLookAngle();
+		double lx = look.x - cv.aimLx, ly = look.y - cv.aimLy, lz = look.z - cv.aimLz;
+		double ex = eye.x - r.ex, ey = eye.y - r.ey, ez = eye.z - r.ez;
+		boolean moved = ex * ex + ey * ey + ez * ez > 0.5 * 0.5;
+		boolean again = changed || !r.done || moved || lx * lx + ly * ly + lz * lz > 0.02 * 0.02;
+		// The full cast just started from about here and is done: the cone would find nothing new.
+		Rays full = cv.rays;
+		double fx = eye.x - full.ex, fy = eye.y - full.ey, fz = eye.z - full.ez;
+		boolean cone = !(!full.active && full.done && fx * fx + fy * fy + fz * fz < 1);
+		if (again && !cone && !moved && !changed) again = false;
+		if (again) {
+			r.clearWork();
+			r.active = false;
+			r.done = true;
+			r.ex = eye.x;
+			r.ey = eye.y;
+			r.ez = eye.z;
+			cv.aimLx = look.x;
+			cv.aimLy = look.y;
+			cv.aimLz = look.z;
+			int bx = Mth.floor(eye.x), by = Mth.floor(eye.y), bz = Mth.floor(eye.z);
+			if (!hidden(m, bx, by, bz) || !open(m, bx, by, bz)) return; // not in a cave
+			r.active = true;
+			r.maxDist = viewDistance(p);
+			// Moved: what came out from behind something since (shadows move as you walk) is looked around from first.
+			if (moved || changed) misses(cv, m, r, steps + (late ? AIM_LATE_BUDGET : MISS_BUDGET));
+			if (cone) {
+				double ax = Math.abs(look.x), ay = Math.abs(look.y), az = Math.abs(look.z);
+				int axis = ax >= ay && ax >= az ? 0 : ay >= az ? 1 : 2;
+				double a = axis == 0 ? look.x : axis == 1 ? look.y : look.z;
+				r.face = axis * 2 + (a > 0 ? 0 : 1);
+				double inv = 1 / Math.abs(a);
+				double uc = (axis == 0 ? look.y : axis == 1 ? look.z : look.x) * inv, vc = (axis == 0 ? look.z : axis == 1 ? look.x : look.y) * inv;
+				// 4 x 4 lines to start (a little past the face's edge is fine: the line just points that way). The middle
+				// ones are done first.
+				double size = AIM_HALF / 2;
+				for (int ring = 1; ring >= 0; ring--) {
+					for (int i = 0; i < 4; i++) {
+						for (int j = 0; j < 4; j++) {
+							boolean inner = (i == 1 || i == 2) && (j == 1 || j == 2);
+							if (inner == (ring == 0)) push(r.stacks[0], uc - AIM_HALF + size * i, vc - AIM_HALF + size * j, size, 0);
+						}
+					}
+				}
+			}
+		}
+		if (!r.active) return;
+		// Even when Anti-ESP is out of time this tick, a little: what they're looking at matters most.
+		long s0 = steps, limit = s0 + (late ? AIM_LATE_BUDGET : AIM_BUDGET);
+		it.unimi.dsi.fastutil.doubles.DoubleArrayList st = r.stacks[0];
+		spread(cv, m, r, limit);
+		while (!st.isEmpty() && steps < limit) {
+			int sz = st.size();
+			double t0 = st.getDouble(sz - 1), size = st.getDouble(sz - 2), v0 = st.getDouble(sz - 3), u0 = st.getDouble(sz - 4);
+			st.size(sz - 4);
+			ray(cv, m, r, st, r.face, u0, v0, size, t0);
+			spread(cv, m, r, limit);
+		}
+		aimUnits += steps - s0;
+		if (r.empty()) {
+			r.active = false;
+			r.clearWork();
+		}
+	}
+
+	/** Work per look at the blocks just out of sight (see Rays.misses). */
+	static final int MISS_BUDGET = 30_000;
+	private static final it.unimi.dsi.fastutil.longs.LongArrayList STILL_MISSED = new it.unimi.dsi.fastutil.longs.LongArrayList();
+
+	/**
+	 * Looks again at the blocks that were just out of sight (from `into`'s eye): what's in sight now is sent and looked
+	 * around from (in `into`). The ones looked at go to the back, so the next go starts with the others.
+	 */
+	private static void misses(CaveView cv, CaveMap m, Rays into, long limit) {
+		var set = cv.rays.misses;
+		if (set.isEmpty()) return;
+		long m0 = steps;
+		STILL_MISSED.clear();
+		var it = set.iterator();
+		while (it.hasNext() && steps < limit) {
+			long q = it.nextLong();
+			it.remove();
+			int x = BlockPos.getX(q), y = BlockPos.getY(q), z = BlockPos.getZ(q);
+			if (!hidden(m, x, y, z) || open(m, x, y, z) || isShown(cv, x, y, z)) continue;
+			if (!seesSolid(m, into.ex, into.ey, into.ez, x, y, z)) {
+				STILL_MISSED.add(q);
+				continue;
+			}
+			show(cv, x, y, z);
+			spreadShown++;
+			if (into.spread.visit(x, y, z)) {
+				into.spread.queue.enqueue(q);
+				into.spreadLeft.enqueue(SPREAD_MAX << 8 | SPREAD_MAX);
+			}
+		}
+		for (int i = 0; i < STILL_MISSED.size(); i++) set.add(STILL_MISSED.getLong(i));
+		missUnits += steps - m0;
+	}
+
+	private static void rays(ServerPlayer p, CaveView cv, CaveMap m, Vec3 eye, boolean changed, boolean late, int spare) {
 		Rays r = cv.rays;
 		if (changed) r.pending = true;
 		long now = AntiEsp.tickNumber();
@@ -853,41 +1044,56 @@ final class CaveSight {
 			r.ex = eye.x;
 			r.ey = eye.y;
 			r.ez = eye.z;
-			int vd = ((dev.wardenworks.antiesp.mixin.ChunkMapAccessor) Compat.level(p).getChunkSource().chunkMap).wardenworks$viewDistance(p);
-			r.maxDist = Mth.clamp(vd * 16, 64, 512);
-			r.stack.clear();
-			// Faces of a cube round the eye, 4x4 lines each to start; the way they're looking goes first.
-			Vec3 look = p.getLookAngle();
-			Integer[] faces = {0, 1, 2, 3, 4, 5};
-			java.util.Arrays.sort(faces, (a, b) -> Double.compare(faceDot(a, look), faceDot(b, look)));
-			for (int f : faces) {
-				for (int i = 0; i < 4; i++) {
-					for (int j = 0; j < 4; j++) push(r, f, -1 + 0.5 * i, -1 + 0.5 * j, 0.5, 0);
+			r.maxDist = viewDistance(p);
+			r.clearWork();
+			// What was just out of sight last time: what's come out from behind something is looked around from first.
+			misses(cv, m, r, steps + MISS_BUDGET);
+			double cell = 2.0 / CELLS;
+			for (int f = 0; f < 6; f++) {
+				for (int i = 0; i < CELLS; i++) {
+					for (int j = 0; j < CELLS; j++) push(r.stacks[(f * CELLS + i) * CELLS + j], -1 + cell * i, -1 + cell * j, cell, 0);
 				}
 			}
 		}
 		long s0 = steps;
-		int budget = late ? RAY_LATE_BUDGET : RAY_BUDGET;
-		it.unimi.dsi.fastutil.doubles.DoubleArrayList st = r.stack;
-		while (!st.isEmpty() && steps - s0 < budget) {
-			int n = st.size();
-			double t0 = st.getDouble(n - 1), size = st.getDouble(n - 2), v0 = st.getDouble(n - 3), u0 = st.getDouble(n - 4);
-			int f = (int) st.getDouble(n - 5);
-			st.size(n - 5);
-			ray(cv, m, r, f, u0, v0, size, t0);
+		long limit = s0 + (late ? RAY_LATE_BUDGET : RAY_BUDGET + spare);
+		// What's left of the cast, the cells nearest where they're looking now first.
+		Vec3 look = p.getLookAngle();
+		int n = 0;
+		for (int k = 0; k < STACKS; k++) {
+			if (r.stacks[k].isEmpty()) continue;
+			double[] c = CELL_DIR[k];
+			double d = c[0] * look.x + c[1] * look.y + c[2] * look.z;
+			int at = n++;
+			while (at > 0 && ORDER_DOT[at - 1] < d) {
+				ORDER[at] = ORDER[at - 1];
+				ORDER_DOT[at] = ORDER_DOT[at - 1];
+				at--;
+			}
+			ORDER[at] = k;
+			ORDER_DOT[at] = d;
+		}
+		spread(cv, m, r, limit); // left from last tick
+		for (int o = 0; o < n && steps < limit; o++) {
+			int k = ORDER[o];
+			it.unimi.dsi.fastutil.doubles.DoubleArrayList st = r.stacks[k];
+			int f = k / (CELLS * CELLS);
+			while (!st.isEmpty() && steps < limit) {
+				int sz = st.size();
+				double t0 = st.getDouble(sz - 1), size = st.getDouble(sz - 2), v0 = st.getDouble(sz - 3), u0 = st.getDouble(sz - 4);
+				st.size(sz - 4);
+				ray(cv, m, r, st, f, u0, v0, size, t0);
+				spread(cv, m, r, limit);
+			}
 		}
 		rayUnits += steps - s0;
-		if (st.isEmpty()) r.active = false;
+		if (r.empty()) {
+			r.active = false;
+			r.clearWork();
+		}
 	}
 
-	private static double faceDot(int f, Vec3 look) {
-		double s = (f & 1) == 0 ? 1 : -1;
-		return s * (f >> 1 == 0 ? look.x : f >> 1 == 1 ? look.y : look.z);
-	}
-
-	private static void push(Rays r, int f, double u0, double v0, double size, double t) {
-		it.unimi.dsi.fastutil.doubles.DoubleArrayList s = r.stack;
-		s.add(f);
+	private static void push(it.unimi.dsi.fastutil.doubles.DoubleArrayList s, double u0, double v0, double size, double t) {
 		s.add(u0);
 		s.add(v0);
 		s.add(size);
@@ -895,7 +1101,7 @@ final class CaveSight {
 	}
 
 	/** Walks one line (through the middle of its square of the face) from distance t0 until it's blocked or splits. */
-	private static void ray(CaveView cv, CaveMap m, Rays r, int f, double u0, double v0, double size, double t0) {
+	private static void ray(CaveView cv, CaveMap m, Rays r, it.unimi.dsi.fastutil.doubles.DoubleArrayList stack, int f, double u0, double v0, double size, double t0) {
 		double u = u0 + size / 2, v = v0 + size / 2, s = (f & 1) == 0 ? 1 : -1;
 		int axis = f >> 1;
 		double dx = axis == 0 ? s : axis == 1 ? v : u;
@@ -906,8 +1112,15 @@ final class CaveSight {
 		dy /= len;
 		dz /= len;
 		double px = r.ex + dx * t0, py = r.ey + dy * t0, pz = r.ez + dz * t0;
-		// A finer line from a split: its own way back to the eye must be clear too (it's a little off its parent's).
-		if (t0 > 0 && !clear(m, r.ex, r.ey, r.ez, px, py, pz)) return;
+		// A finer line from a split is a little off its parent's (less than half a block where it split), so it could
+		// slip past the edge of something the parent only just got by: its own way from the eye is checked. Walked from
+		// both ends at once, a blocked one stops after a few blocks (most are blocked right by the eye or the split).
+		if (t0 > 0) {
+			long b0 = steps;
+			boolean ok = clear(m, r.ex, r.ey, r.ez, px, py, pz);
+			backUnits += steps - b0;
+			if (!ok) return;
+		}
 		int x = Mth.floor(px), y = Mth.floor(py), z = Mth.floor(pz);
 		int sx = dx > 0 ? 1 : -1, sy = dy > 0 ? 1 : -1, sz = dz > 0 ? 1 : -1;
 		double inf = Double.POSITIVE_INFINITY;
@@ -919,15 +1132,15 @@ final class CaveSight {
 		int csx = Integer.MIN_VALUE, csy = 0, csz = 0;
 		long[] see = null, hid = null;
 		boolean loaded = true;
-		int openRun = 0, st = 0;
+		int openRun = 0, st = 0, lastAxis = -1;
 		while (t <= max) {
 			if (t > t0 && size * t > RAY_GAP) {
 				// Lines this far apart could miss a block: four finer ones go on from here.
 				double h = size / 2;
-				push(r, f, u0, v0, h, t);
-				push(r, f, u0 + h, v0, h, t);
-				push(r, f, u0, v0 + h, h, t);
-				push(r, f, u0 + h, v0 + h, h, t);
+				push(stack, u0, v0, h, t);
+				push(stack, u0 + h, v0, h, t);
+				push(stack, u0, v0 + h, h, t);
+				push(stack, u0 + h, v0 + h, h, t);
 				break;
 			}
 			if (y < m.minY || y > m.maxY) break; // out of the world: nothing hidden there
@@ -944,35 +1157,122 @@ final class CaveSight {
 			if (!loaded) break;
 			int i = Bits.index(x, y, z);
 			boolean through = Bits.get(see, i);
+			boolean fresh = false;
 			if (Bits.get(hid, i)) {
 				openRun = 0;
-				if (!isShown(cv, x, y, z)) show(cv, x, y, z);
+				if (!isShown(cv, x, y, z)) {
+					show(cv, x, y, z);
+					fresh = true;
+				}
 			} else if (through && ++openRun > RAY_OPEN_RUN) {
 				break;
 			}
-			if (!through) break;
+			if (!through) {
+				// Landed on a floor or wall. The lower the angle, the further apart lines land on it: look around there.
+				// On a block they already had, only right next to it (what's around was looked at when it was sent), except
+				// where they're looking.
+				double c = lastAxis == 0 ? Math.abs(dx) : lastAxis == 1 ? Math.abs(dy) : lastAxis == 2 ? Math.abs(dz) : 1;
+				double gap = Math.min(RAY_GAP, size * Math.max(t, 1));
+				int left = Math.min(SPREAD_MAX, (int) Math.ceil(0.5 * gap / Math.max(c, 0.04)) + 1);
+				if (!fresh && !r.aim && Bits.get(hid, i)) left = Math.min(left, 2);
+				if (r.spread.visit(x, y, z)) {
+					r.spread.queue.enqueue(BlockPos.asLong(x, y, z));
+					r.spreadLeft.enqueue(left << 8 | left);
+				}
+				break;
+			}
 			st++;
 			if (tmx < tmy) {
 				if (tmx < tmz) {
 					x += sx;
 					t = tmx;
 					tmx += tdx;
+					lastAxis = 0;
 				} else {
 					z += sz;
 					t = tmz;
 					tmz += tdz;
+					lastAxis = 2;
 				}
 			} else if (tmy < tmz) {
 				y += sy;
 				t = tmy;
 				tmy += tdy;
+				lastAxis = 1;
 			} else {
 				z += sz;
 				t = tmz;
 				tmz += tdz;
+				lastAxis = 2;
 			}
 		}
 		steps += st + 1;
+	}
+
+	/**
+	 * Looks around where lines landed: solid blocks touching see-through ones (the floor or wall the line landed on)
+	 * within a few blocks of it, going from block to block by sides and edges. Each that's hidden and not sent yet gets lines from the eye like the far look gives it,
+	 * and is sent if in sight (and looked around from in turn, so a big floor nobody's seen yet is done in one go).
+	 * Blocks they already have are only walked over. How far: about how far apart lines land there (more at low angles).
+	 */
+	private static void spread(CaveView cv, CaveMap m, Rays r, long limit) {
+		long sp0 = steps;
+		try {
+			spread0(cv, m, r, limit);
+		} finally {
+			spreadUnits += steps - sp0;
+		}
+	}
+
+	private static void spread0(CaveView cv, CaveMap m, Rays r, long limit) {
+		Pass sp = r.spread;
+		double ex = r.ex, ey = r.ey, ez = r.ez, max2 = r.maxDist * r.maxDist;
+		while (!sp.queue.isEmpty() && steps < limit) {
+			long a = sp.queue.dequeueLong();
+			int packed = r.spreadLeft.dequeueInt();
+			int left = packed & 0xFF, full = packed >>> 8;
+			if (left <= 0) continue;
+			int ax = BlockPos.getX(a), ay = BlockPos.getY(a), az = BlockPos.getZ(a);
+			steps += 18;
+			// The 18 blocks sharing a side or an edge with it (a floor, a step up or down, round a corner).
+			for (int ox = -1; ox <= 1; ox++) {
+				for (int oy = -1; oy <= 1; oy++) {
+					for (int oz = -1; oz <= 1; oz++) {
+						int k = (ox & 1) + (oy & 1) + (oz & 1);
+						if (k == 0 || k == 3) continue;
+						int x = ax + ox, y = ay + oy, z = az + oz;
+						if (y < m.minY || y > m.maxY || open(m, x, y, z)) continue;
+						double qx = x + 0.5 - ex, qy = y + 0.5 - ey, qz = z + 0.5 - ez;
+						if (qx * qx + qy * qy + qz * qz > max2 || !sp.visit(x, y, z) || !surface(m, x, y, z)) continue;
+						long q = BlockPos.asLong(x, y, z);
+						if (hidden(m, x, y, z) && !isShown(cv, x, y, z)) {
+							if (!seesSolid(m, ex, ey, ez, x, y, z)) {
+								Rays keep = r.aim ? cv.rays : r;
+								if (keep.misses.add(q) && keep.misses.size() > MISS_MAX) keep.misses.removeFirstLong();
+								// Past a shadow (behind a bump) the floor may be in sight again: a few blocks on.
+								if (left > 2) {
+									sp.queue.enqueue(q);
+									r.spreadLeft.enqueue(full << 8 | (left - 2));
+								}
+								continue;
+							}
+							show(cv, x, y, z);
+							spreadShown++;
+							sp.queue.enqueue(q);
+							r.spreadLeft.enqueue(full << 8 | full);
+						} else if (left > 1) {
+							sp.queue.enqueue(q);
+							r.spreadLeft.enqueue(full << 8 | (left - 1));
+						}
+					}
+				}
+			}
+		}
+	}
+
+	/** A solid block with something see-through next to it. */
+	private static boolean surface(CaveMap m, int x, int y, int z) {
+		return open(m, x + 1, y, z) || open(m, x - 1, y, z) || open(m, x, y + 1, z) || open(m, x, y - 1, z) || open(m, x, y, z + 1) || open(m, x, y, z - 1);
 	}
 
 	// ---------------------------------------------------------------- aimed at

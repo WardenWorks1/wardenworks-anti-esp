@@ -20,7 +20,10 @@ final class CaveView {
 	/** Standing still: a finer look close by, for blocks only a sliver of is in sight (done once per spot). */
 	final CaveSight.Pass fine = new CaveSight.Pass(false);
 	/** Long range: lines from the eye out to their view distance. */
-	final CaveSight.Rays rays = new CaveSight.Rays();
+	final CaveSight.Rays rays = new CaveSight.Rays(false);
+	/** Every tick: a few lines where they're looking right now (see CaveSight.aim()), and the look they were cast for. */
+	final CaveSight.Rays aim = new CaveSight.Rays(true);
+	double aimLx, aimLy, aimLz;
 	/** Ticks since the close look was last started (how long the player has been standing still). */
 	int stillTicks;
 	/** Blocks that just opened up where this player can see (dug out, exploded): looked at from next tick on. */
@@ -79,6 +82,7 @@ final class CaveView {
 		far.stop();
 		fine.stop();
 		rays.stop();
+		aim.stop();
 		stillTicks = 0;
 		opened.clear();
 		confirmed.clear();

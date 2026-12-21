@@ -228,6 +228,8 @@ public final class SelfTest {
 						case "fuzzBlocks" -> fuzzBlocks();
 						case "lava" -> lava();
 						case "ahead" -> ahead();
+						case "lavaLake" -> lavaLake();
+						case "teammates" -> teammates();
 						default -> note("unknown part " + part);
 					}
 				}
@@ -497,6 +499,8 @@ public final class SelfTest {
 			deepCaves();
 			lava();
 			ahead();
+			lavaLake();
+			teammates();
 			fuzzEntities();
 			fuzzBlocks();
 			performance();
@@ -589,6 +593,8 @@ public final class SelfTest {
 			int bad = 0;
 			List<Vec3> eyes = s.eyes.subList(Math.min(since, s.eyes.size()), s.eyes.size());
 			java.util.Map<BlockPos, Boolean> seenAir = new java.util.HashMap<>();
+			// Lines go out as far as they can see (their view distance), so the truth has to look that far too.
+			double far = dev.wardenworks.antiesp.core.Caves.sightRange(s.player) + 2, far2 = far * far;
 			for (BlockPos p : BlockPos.betweenClosed(lo, hi)) {
 				if (p.getY() < level.getMinY() || p.getY() > level.getMaxY()) continue;
 				BlockState real = level.getBlockState(p);
@@ -599,7 +605,7 @@ public final class SelfTest {
 				boolean seenIt = false;
 				for (int i = eyes.size() - 1; i >= 0 && !seenIt; i--) {
 					Vec3 e = eyes.get(i);
-					if (e.distanceToSqr(Vec3.atCenterOf(q)) > 72 * 72) continue;
+					if (e.distanceToSqr(Vec3.atCenterOf(q)) > far2) continue;
 					seenIt = Truth.anyPartVisible(level, e, q);
 				}
 				if (seenIt || inMargin(q, eyes, seenAir) || (digger && oneAhead(q, eyes))) {
@@ -610,7 +616,7 @@ public final class SelfTest {
 				Vec3 sliceEye = null;
 				for (int i = eyes.size() - 1; i >= 0 && sliceEye == null; i--) {
 					Vec3 e = eyes.get(i);
-					if (e.distanceToSqr(Vec3.atCenterOf(q)) <= 72 * 72 && Truth.slicesVisible(level, e, q)) sliceEye = e;
+					if (e.distanceToSqr(Vec3.atCenterOf(q)) <= far2 && Truth.slicesVisible(level, e, q)) sliceEye = e;
 				}
 				if (sliceEye != null) {
 					ok.add(q);
@@ -984,6 +990,13 @@ public final class SelfTest {
 				// Land spots near spawn (skip water), at least 120 blocks apart, with the ground around them generated.
 				BlockPos sp = level.getRespawnData().pos();
 				List<String> skipped = new ArrayList<>();
+				for (String xz : System.getProperty("wardenworks.selftest.spots", "").split(";")) {
+					String[] a = xz.trim().split(",");
+					if (a.length != 2) continue;
+					int x = Integer.parseInt(a[0].trim()), z = Integer.parseInt(a[1].trim());
+					level.getChunk(x >> 4, z >> 4);
+					spots.add(new BlockPos(x, level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z), z));
+				}
 				search:
 				for (int ring = 0; ring <= 24; ring++) {
 					for (int i = -ring; i <= ring; i++) {
@@ -1976,6 +1989,247 @@ public final class SelfTest {
 				for (Spy s : List.of(sw[0], up[0])) {
 					s.leave();
 					spies.remove(s);
+				}
+			});
+		}
+
+		/**
+		 * A big lava lake in a sealed cavern (88 x 88), with blocks standing in it and sticking out of it. Spies look at it
+		 * from the shore, from up high and while walking along the shore: lava (and what's in it) that's in plain sight has
+		 * to turn real within a tick or two, not stay stone.
+		 */
+		void lavaLake() {
+			BlockPos base = at(400, 0, 560);
+			final int W = 95, H = 34;
+			List<BlockPos> top = new ArrayList<>();
+			then(() -> {
+				for (int cx = (base.getX() - 16) >> 4; cx <= (base.getX() + W + 16) >> 4; cx++) {
+					for (int cz = (base.getZ() - 16) >> 4; cz <= (base.getZ() + W + 16) >> 4; cz++) level.getChunk(cx, cz);
+				}
+				quickFill(base, base.offset(W, H, W), Blocks.STONE.defaultBlockState());
+				quickFill(base.offset(3, 8, 3), base.offset(W - 3, H - 3, W - 3), Blocks.AIR.defaultBlockState());
+				quickFill(base.offset(6, 5, 6), base.offset(W - 6, 7, W - 6), Blocks.LAVA.defaultBlockState());
+				Random r = new Random(7);
+				BlockState[] kinds = {Blocks.DEEPSLATE.defaultBlockState(), Blocks.MAGMA_BLOCK.defaultBlockState(), Blocks.GOLD_ORE.defaultBlockState(), Blocks.DIAMOND_ORE.defaultBlockState()};
+				for (int i = 0; i < 80; i++) {
+					BlockPos p = base.offset(8 + r.nextInt(W - 16), 7, 8 + r.nextInt(W - 16));
+					level.setBlock(p, kinds[i % 4], Block.UPDATE_CLIENTS);
+					if (i % 3 == 0) level.setBlock(p.above(), kinds[i % 4], Block.UPDATE_CLIENTS);
+				}
+				for (int x = 6; x <= W - 6; x++) {
+					for (int z = 6; z <= W - 6; z++) {
+						top.add(base.offset(x, 7, z));
+						if (Truth.solid(level, base.getX() + x, base.getY() + 8, base.getZ() + z)) top.add(base.offset(x, 8, z));
+					}
+				}
+			});
+			sleep(5);
+			lakeLook("shore", base.offset(4, 8, W / 2), -90, top, base.offset(W - 8, 7, W / 2));
+			lakeLook("high up", base.offset(4, 20, 12), -60, top, base.offset(W - 8, 7, W - 8));
+			lakeWalk(base, W, top);
+		}
+
+		/** Lake blocks in `top` clearly in sight from the eye (and, with a look, within that many degrees of it). */
+		List<BlockPos> lakeSeen(Vec3 eye, List<BlockPos> top, Vec3 look) {
+			return lakeSeen(eye, top, look, 40);
+		}
+
+		List<BlockPos> lakeSeen(Vec3 eye, List<BlockPos> top, Vec3 look, double degrees) {
+			List<BlockPos> out = new ArrayList<>();
+			for (BlockPos p : top) {
+				if (!dev.wardenworks.antiesp.core.Caves.hiddenAt(level, p)) continue;
+				Vec3 d = Vec3.atCenterOf(p).subtract(eye);
+				if (look != null && d.normalize().dot(look) < Math.cos(Math.toRadians(degrees))) continue;
+				if (Truth.blockClearlyVisible(level, eye, p)) out.add(p);
+			}
+			return out;
+		}
+
+		int lakeWrong(Spy s, List<BlockPos> cells, List<String> ex) {
+			int n = 0;
+			for (BlockPos p : cells) {
+				BlockState have = s.clientBlock(p);
+				if (have == level.getBlockState(p)) continue;
+				n++;
+				if (ex.size() < 3) ex.add(p.toShortString() + " has " + (have == null ? "nothing" : Viz.id(have)));
+			}
+			return n;
+		}
+
+		/** The lake's corner (lavaLake builds it at at(400, 0, 560)). */
+		BlockPos base(BlockPos probe) {
+			return at(400, 0, 560);
+		}
+
+		/** A spy appears at `feet`, looking along the yaw; counts lake blocks in sight it still has as stone after a few ticks. */
+		void lakeLook(String where, BlockPos feet, float yaw, List<BlockPos> top, BlockPos probe) {
+			Spy[] sp = new Spy[1];
+			List<BlockPos> seen = new ArrayList<>(), ahead = new ArrayList<>(), cross = new ArrayList<>();
+			int[] at = {-1};
+			StringBuilder log = new StringBuilder();
+			then(() -> {
+				sp[0] = spy("Lake" + where.replace(" ", ""), feet, yaw);
+				sp[0].player.getAbilities().invulnerable = true;
+				sp[0].player.onUpdateAbilities();
+			});
+			steps.add(age -> {
+				if (at[0] < 0) {
+					if (sp[0].clientBlock(probe) == null && age < 100) return false;
+					at[0] = age;
+					// Worked out now: the cave map may only exist once a player is in the world.
+					Vec3 eye = sp[0].player.getEyePosition();
+					seen.addAll(lakeSeen(eye, top, null));
+					ahead.addAll(lakeSeen(eye, top, sp[0].player.getLookAngle()));
+					cross.addAll(lakeSeen(eye, top, sp[0].player.getLookAngle(), 10));
+				}
+				int t = age - at[0];
+				if (t == 1 || t == 2 || t == 5 || t == 10 || t == 20 || t == 60) {
+					int all = lakeWrong(sp[0], seen, new ArrayList<>()), front = lakeWrong(sp[0], ahead, new ArrayList<>());
+					log.append(String.format(Locale.ROOT, " t%d: %d/%d in front, %d/%d all;", t, front, ahead.size(), all, seen.size()));
+					if (t == 1) {
+						int c = lakeWrong(sp[0], cross, new ArrayList<>());
+						check("Lava lake from " + where + ": what's at your crosshair is real after a tick", c == 0, c + " of " + cross.size() + " still stone");
+					}
+					if (t == 10) {
+						// Just got here, in a cave this big: a few ticks for all of it (what they look at is first, above).
+						List<String> ex = new ArrayList<>();
+						int n = lakeWrong(sp[0], seen, ex);
+						check("Lava lake from " + where + ": everything in sight is real after 10 ticks", n == 0, n + " of " + seen.size() + " still stone " + ex);
+					}
+				}
+				if (t < 60) return false;
+				{
+					List<String> ex = new ArrayList<>();
+					int leak = unseen(sp[0], base(probe).offset(0, 0, 0), base(probe).offset(95, 34, 95), 0, new java.util.HashSet<>(), ex);
+					check("Lava lake from " + where + ": nothing you can't see is sent", leak == 0, leak + " " + ex);
+				}
+				note("lake from " + where + " (still stone):" + log + " players online " + server.getPlayerList().getPlayerCount() + ", "
+						+ dev.wardenworks.antiesp.core.Caves.debugSight(sp[0].player, probe).split(" ")[0]);
+				int shownN = 0;
+				for (BlockPos q : seen) {
+					if (sp[0].clientBlock(q) == level.getBlockState(q)) continue;
+					if (shownN++ < 2) note("  still stone " + q.subtract(feet).toShortString() + " " + dev.wardenworks.antiesp.core.Caves.why(sp[0].player, q));
+				}
+				note("Caves: " + AntiEsp.stats().get("Caves") + "; " + AntiEsp.stats().get("Time per tick"));
+				sp[0].leave();
+				spies.remove(sp[0]);
+				return true;
+			});
+		}
+
+		/** A spy walks along the shore (sprinting): what it saw 2 ticks ago must be real by now, and what's in front of it. */
+		void lakeWalk(BlockPos base, int W, List<BlockPos> top) {
+			Spy[] sp = new Spy[1];
+			java.util.ArrayDeque<Object[]> due = new java.util.ArrayDeque<>(), late = new java.util.ArrayDeque<>();
+			int[] worst = {0, 0, 0}, total = {0, 0, 0}, samples = {0};
+			List<String> ex = new ArrayList<>();
+			then(() -> {
+				sp[0] = spy("LakeWalker", base.offset(4, 8, 8), -60);
+				sp[0].player.getAbilities().invulnerable = true;
+				sp[0].player.onUpdateAbilities();
+			});
+			steps.add(age -> age > 100 || sp[0].clientBlock(base.offset(W - 8, 7, W - 8)) != null);
+			sleep(30); // what it sees from where it appeared is done (that's lakeLook's part)
+			steps.add(age -> {
+				double z = 8.5 + age * 0.28; // from where it is (it appeared in the middle of the block)
+				float yaw = (float) (-90 + 40 * Math.sin(age * 0.05));
+				if (z > W - 8) {
+					note(String.format(Locale.ROOT, "lake walk: %d samples, still stone 2 ticks after being in sight: worst %d, total %d; 5 ticks after: worst %d, total %d; in front, now: worst %d, total %d %s",
+							samples[0], worst[0], total[0], worst[2], total[2], worst[1], total[1], ex));
+					check("Lava lake walk: next to nothing in sight is still stone 2 ticks later", total[0] <= 250, "total " + total[0] + ", worst " + worst[0] + " " + ex);
+					check("Lava lake walk: next to nothing in sight is still stone 5 ticks later", total[2] <= 10, "total " + total[2] + ", worst " + worst[2]);
+					List<String> lx = new ArrayList<>();
+					int leak = unseen(sp[0], base, base.offset(W, 34, W), 0, new java.util.HashSet<>(), lx);
+					check("Lava lake walk: nothing you can't see is sent", leak == 0, leak + " " + lx);
+					note("Caves: " + AntiEsp.stats().get("Caves") + "; " + AntiEsp.stats().get("Time per tick"));
+					sp[0].leave();
+					spies.remove(sp[0]);
+					return true;
+				}
+				sp[0].moveTo(base.getX() + 4.5, base.getY() + 8, base.getZ() + z, yaw, 0);
+				Vec3 eye = sp[0].player.getEyePosition();
+				if (age % 8 == 0) {
+					due.add(new Object[] {age + 2, eye});
+					late.add(new Object[] {age + 5, eye});
+				}
+				while (!late.isEmpty() && (int) late.peek()[0] <= age) {
+					Vec3 le = (Vec3) late.poll()[1];
+					List<BlockPos> ls = lakeSeen(le, top, null);
+					int n = lakeWrong(sp[0], ls, new ArrayList<>());
+					if (n > 0 && System.getProperty("wardenworks.selftest.only", "").contains("lavaLake")) {
+						int shown = 0;
+						for (BlockPos q : ls) if (sp[0].clientBlock(q) != level.getBlockState(q)) {
+							String w = dev.wardenworks.antiesp.core.Caves.why(sp[0].player, q);
+							if (w.contains("shown=true")) shown++;
+							else if (shown == 0 && n > 0) {
+								note("still stone " + q.subtract(base).toShortString() + " from " + le + " dist " + String.format(Locale.ROOT, "%.1f", Vec3.atCenterOf(q).distanceTo(le)) + ": " + w);
+								n = -n;
+								break;
+							}
+						}
+						n = Math.abs(n);
+						if (shown > 0) note(shown + " still stone though shown");
+					}
+					total[2] += n;
+					worst[2] = Math.max(worst[2], n);
+				}
+				while (!due.isEmpty() && (int) due.peek()[0] <= age) {
+					Vec3 e = (Vec3) due.poll()[1];
+					int n = lakeWrong(sp[0], lakeSeen(e, top, null), ex);
+					int f = lakeWrong(sp[0], lakeSeen(eye, top, sp[0].player.getLookAngle()), new ArrayList<>());
+					samples[0]++;
+					if (n > 20) note("lake walk: " + n + " still stone 2 ticks after, at step " + age + " z " + String.format(Locale.ROOT, "%.2f", e.z - base.getZ()));
+					total[0] += n;
+					worst[0] = Math.max(worst[0], n);
+					total[1] += f;
+					worst[1] = Math.max(worst[1], f);
+				}
+				return false;
+			});
+		}
+
+		/**
+		 * Teammates by playing together: a spy boxed in stone, a friend 8 blocks outside. Not shown at first; shown through
+		 * the walls once they've been near each other long enough; hidden again past teammateDistance, and when one hurts
+		 * the other. A stranger who just arrived stays hidden.
+		 */
+		void teammates() {
+			BlockPos base = at(400, 0, 640);
+			Spy[] s = new Spy[3];
+			then(() -> {
+				for (int cx = (base.getX() - 16) >> 4; cx <= (base.getX() + 48) >> 4; cx++) {
+					for (int cz = (base.getZ() - 16) >> 4; cz <= (base.getZ() + 32) >> 4; cz++) level.getChunk(cx, cz);
+				}
+				quickFill(base, base.offset(40, 8, 16), Blocks.AIR.defaultBlockState());
+				quickFill(base.offset(3, 0, 3), base.offset(7, 4, 7), Blocks.STONE.defaultBlockState());
+				quickFill(base.offset(5, 1, 5), base.offset(5, 2, 5), Blocks.AIR.defaultBlockState());
+				AntiEsp.config.teammateMinutes = 0.1; // 6 seconds, for the test
+				AntiEsp.config.teammateDistance = 15;
+				s[0] = spy("Boxed", base.offset(5, 1, 5), -90);
+				s[1] = spy("Friend", base.offset(13, 1, 5), 90);
+			});
+			sleep(40);
+			then(() -> check("Teammates: someone outside your box isn't shown before you've played together", !s[0].known.contains(id(s[1])), ""));
+			waitFor("Teammates: after a while together, your friend outside the box is shown through the walls", 0, 160,
+					() -> s[0].known.contains(id(s[1])) && s[1].known.contains(id(s[0])));
+			then(() -> {
+				s[2] = spy("Stranger", base.offset(5, 1, 13), 180);
+				place(s[1], base.offset(30, 1, 5), 90);
+			});
+			waitFor("Teammates: past teammateDistance your friend is hidden again", 0, 60, () -> !s[0].known.contains(id(s[1])));
+			then(() -> {
+				check("Teammates: a stranger who just got here isn't shown through the walls", !s[0].known.contains(id(s[2])), "");
+				place(s[1], base.offset(13, 1, 5), 90);
+			});
+			waitFor("Teammates: back close, shown again", 0, 10, () -> s[0].known.contains(id(s[1])));
+			then(() -> s[0].player.hurtServer(level, level.damageSources().playerAttack(s[1].player), 1.0F));
+			waitFor("Teammates: once your friend hurts you, they're hidden behind walls again", 0, 80,
+					() -> !s[0].known.contains(id(s[1])) && !dev.wardenworks.antiesp.core.Teammates.mates(s[0].player, s[1].player));
+			then(() -> {
+				AntiEsp.config.teammateMinutes = 3;
+				for (Spy x : s) {
+					x.leave();
+					spies.remove(x);
 				}
 			});
 		}

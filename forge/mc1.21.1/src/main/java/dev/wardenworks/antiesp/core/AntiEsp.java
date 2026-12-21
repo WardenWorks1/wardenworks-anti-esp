@@ -104,6 +104,7 @@ public final class AntiEsp {
 	}
 
 	public static void stop() {
+		Teammates.clear();
 		server = null;
 		OCCLUDERS.clear();
 		Changes.clear();
@@ -182,6 +183,7 @@ public final class AntiEsp {
 		if (root == viewer.getRootVehicle()) return true; // riding together
 		if (config.showGlowing && (target.isCurrentlyGlowing() || root.isCurrentlyGlowing())) return true;
 		if (config.showTeammates && (viewer.isAlliedTo(target) || target.isAlliedTo(viewer))) return true;
+		if (Teammates.close(viewer, target)) return true; // played together: through walls, this close
 		if (target instanceof Leashable l && l.getLeashHolder() == viewer) return true;
 		if (config.combatShowTicks > 0 && target instanceof LivingEntity le) {
 			if (viewer.getLastHurtByMob() == le && viewer.tickCount - viewer.getLastHurtByMobTimestamp() < config.combatShowTicks) {
@@ -351,6 +353,7 @@ public final class AntiEsp {
 		for (WorldOccluder occ : OCCLUDERS.values()) occ.reset();
 		List<ServerPlayer> players = s.getPlayerList().getPlayers();
 		try {
+			Teammates.tick(players, tick);
 			Caves.tick(players);
 		} catch (Throwable t) {
 			problem(t);
@@ -819,6 +822,7 @@ public final class AntiEsp {
 		m.put("Checks / skipped / flips / reveals", checks + " / " + skips + " / " + flips + " / " + reveals);
 		m.put("Ticks over budget", String.valueOf(budgetHits));
 		m.put("Left spectator (hidden again)", rehides + " times, " + rehideSent + " chunks re-sent, " + rehideSkipped + " skipped (nothing to hide)");
+		m.put("Teammates (played together)", Teammates.count() + " pairs");
 		m.put("Packets sent by Anti-ESP itself", ownPackets + " " + ownByKind);
 		if (s != null) m.put("Caves", Caves.summary(s.getPlayerList().getPlayers()));
 		return m;

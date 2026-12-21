@@ -142,6 +142,7 @@ public final class AntiEsp {
 				}
 			}
 			VIEWERS.clear();
+			Teammates.clear();
 			MAPS.clear();
 		}
 	}
@@ -278,6 +279,7 @@ public final class AntiEsp {
 				Viewer v = VIEWERS.get(attacker.getUniqueId());
 				if (v != null) v.hurt.put(victimId, tick);
 			}
+			if (attacker != null && victim != null) Teammates.hurtEachOther(attacker.getUniqueId(), victim.getUniqueId(), tick);
 		}
 	}
 
@@ -340,12 +342,18 @@ public final class AntiEsp {
 		v.eyeX = eye.getX();
 		v.eyeY = eye.getY();
 		v.eyeZ = eye.getZ();
+		v.eyeWorld = p.getWorld().getUID();
 		v.exemptNow = exempt(p, v);
 		if (tick % 20 == 0) MAX_HEALTH.put(p.getEntityId(), maxHealth(p));
 	}
 
 	private static void worldTick(long start) {
 		if (tick % 200 == 0) for (CaveMap m : MAPS.values()) m.changes.prune(tick - MAX_REUSE - 20);
+		if (tick % Teammates.EVERY == 0) {
+			List<Viewer> online = new ArrayList<>();
+			for (Viewer v : VIEWERS.values()) if (v.player != null && v.eyeWorld != null) online.add(v);
+			Teammates.tick(online, tick);
+		}
 		try {
 			Caves.tick();
 		} catch (Throwable t) {
@@ -572,6 +580,7 @@ public final class AntiEsp {
 				// scoreboards off the main thread (Folia): skip the team check
 			}
 		}
+		if (target instanceof Player tp && Teammates.close(v, tp.getUniqueId())) return true;
 		if (target instanceof LivingEntity le) {
 			try {
 				if (le.isLeashed() && le.getLeashHolder() == viewer) return true;
@@ -1244,6 +1253,7 @@ public final class AntiEsp {
 			m.put("Checks / skipped / flips / reveals", checks + " / " + skips + " / " + flips + " / " + reveals);
 			m.put("Ticks over budget", String.valueOf(budgetHits));
 			m.put("Left spectator (hidden again)", rehides + " times");
+			m.put("Teammates (played together)", Teammates.count() + " pairs");
 			m.put("Packets sent by Anti-ESP itself", String.valueOf(ownPackets));
 			m.put("Caves", Caves.summary());
 			return m;

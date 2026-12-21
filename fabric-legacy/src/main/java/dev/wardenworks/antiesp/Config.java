@@ -54,6 +54,8 @@ public final class Config {
 	public double blockAlwaysVisibleDistance = 5.0;
 	public int hideDelayTicks = 20;
 	public boolean showTeammates = true;
+	public double teammateMinutes = 3.0;
+	public double teammateDistance = 15.0;
 	public boolean showGlowing = true;
 	public int combatShowTicks = 60;
 	public boolean thirdPersonCameras = true;
@@ -108,6 +110,8 @@ public final class Config {
 		blockAlwaysVisibleDistance = clamp(blockAlwaysVisibleDistance, 0, 64);
 		hideDelayTicks = (int) clamp(hideDelayTicks, 0, 200);
 		combatShowTicks = (int) clamp(combatShowTicks, 0, 1200);
+		teammateMinutes = clamp(teammateMinutes, 0, 120);
+		teammateDistance = clamp(teammateDistance, 0, 64);
 		entityPadding = clamp(entityPadding, 0, 2);
 		soundGrid = (int) clamp(soundGrid, 2, 64);
 		tickBudgetMs = clamp(tickBudgetMs, 0.5, 40);
@@ -187,6 +191,10 @@ public final class Config {
 
 				  // Always show teammates and pets to each other.
 				  "showTeammates": %s,
+				  // Players who spend this many minutes near each other without hurting each other count as teammates
+				  // too, and see each other through walls when they're this close (in blocks). 0 turns it off.
+				  "teammateMinutes": %s,
+				  "teammateDistance": %s,
 				  // Always show glowing entities (players expect to see them through walls).
 				  "showGlowing": %s,
 				  // Keep showing someone you're fighting for this many ticks, even behind a wall.
@@ -230,7 +238,7 @@ public final class Config {
 				""".formatted(enabled, hide.players, hide.mobs, hide.armorStands, hide.itemFrames, hide.minecarts,
 				hide.boats, hide.droppedItems, hideBlocks, list(hiddenBlocks, "  "), hideCaves, list(caveWorlds, "  "),
 				caveOpenDepth, caveEntranceDistance, caveRevealDistance, caveSightMargin, caveFloodRadius, caveFloodMaxBlocks, num(alwaysVisibleDistance),
-				num(blockAlwaysVisibleDistance), hideDelayTicks, showTeammates, showGlowing, combatShowTicks,
+				num(blockAlwaysVisibleDistance), hideDelayTicks, showTeammates, num(teammateMinutes), num(teammateDistance), showGlowing, combatShowTicks,
 				thirdPersonCameras, predictMovement, num(entityPadding), spoofHealth, stripEquipment, fuzzSounds,
 				soundGrid, protectLocatorBar, num(tickBudgetMs), list(disabledWorlds, "  "), GSON.toJson(bypassPermission),
 				stats, GSON.toJson(statsUrl), GSON.toJson(statsServerId));

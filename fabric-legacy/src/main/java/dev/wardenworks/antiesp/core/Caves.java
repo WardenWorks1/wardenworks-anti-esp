@@ -376,6 +376,11 @@ public final class Caves {
 
 	// ---------------------------------------------------------------- what a player has
 
+	/** How far the long-range look goes for this player (their view distance), in blocks. */
+	public static double sightRange(ServerPlayer p) {
+		return CaveSight.viewDistance(p);
+	}
+
 	/** Is this block hidden (sent as fill to players who can't see it)? For tests and debugging. */
 	public static boolean hiddenAt(ServerLevel level, BlockPos pos) {
 		CaveMap m = map(level);
@@ -710,7 +715,7 @@ public final class Caves {
 				for (long[] x : secs) if (x != null && seen.add(x)) b += 16 + 8L * x.length;
 			}
 			for (long[] x : cv.shown.values()) if (seen.add(x)) b += 16 + 8L * x.length;
-			b += cv.near.memoryBytes() + cv.far.memoryBytes() + cv.rays.memoryBytes();
+			b += cv.near.memoryBytes() + cv.far.memoryBytes() + cv.rays.memoryBytes() + cv.aim.memoryBytes();
 		}
 		return b;
 	}
@@ -1010,10 +1015,10 @@ public final class Caves {
 		return String.format(java.util.Locale.ROOT,
 				"%d chunks mapped (%.3f ms each), %d hidden blocks seen by players now, %d blocks revealed, %d chunks re-sent; "
 						+ "sight: %d looks (%d close, %d far), %d blocks checked, %d lines (%.1f blocks each), %.1fk units (close %.1fk, far full %.1fk, "
-						+ "far onward %.1fk, entrances %.1fk, margin %.1fk, fine %.1fk in %d, long-range lines %.1fk in %d casts), %d aimed at, %d sent ahead, %.1f ms total; memory %.0f KB",
+						+ "far onward %.1fk, entrances %.1fk, margin %.1fk, fine %.1fk in %d, long-range lines %.1fk in %d casts, %d found around where they landed, back %.1fk spread %.1fk, aim %.1fk, misses %.1fk), %d aimed at, %d sent ahead, %.1f ms total; memory %.0f KB",
 				chunks, classified == 0 ? 0 : classifyNanos / (double) classified / 1e6, seen, revealedBlocks, resentChunks,
 				CaveSight.looks, CaveSight.nearStarts, CaveSight.farStarts, CaveSight.cells, CaveSight.rays,
 				CaveSight.rays == 0 ? 0 : CaveSight.steps / (double) CaveSight.rays, sightUnits() / 1e3, CaveSight.nearUnits / 1e3,
-				CaveSight.farUnits / 1e3, CaveSight.onwardUnits / 1e3, CaveSight.entryUnits / 1e3, CaveSight.marginUnits / 1e3, CaveSight.fineUnits / 1e3, CaveSight.fineStarts, CaveSight.rayUnits / 1e3, CaveSight.rayCasts, aimedAtBlocks, aheadBlocks, CaveSight.nanos / 1e6, memoryBytes(players) / 1024.0);
+				CaveSight.farUnits / 1e3, CaveSight.onwardUnits / 1e3, CaveSight.entryUnits / 1e3, CaveSight.marginUnits / 1e3, CaveSight.fineUnits / 1e3, CaveSight.fineStarts, CaveSight.rayUnits / 1e3, CaveSight.rayCasts, CaveSight.spreadShown, CaveSight.backUnits / 1e3, CaveSight.spreadUnits / 1e3, CaveSight.aimUnits / 1e3, CaveSight.missUnits / 1e3, aimedAtBlocks, aheadBlocks, CaveSight.nanos / 1e6, memoryBytes(players) / 1024.0);
 	}
 }

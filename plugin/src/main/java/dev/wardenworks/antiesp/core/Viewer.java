@@ -60,6 +60,7 @@ public final class Viewer {
 	volatile boolean exemptNow;
 	volatile int selfId = -1;
 	volatile double eyeX, eyeY, eyeZ;
+	volatile @Nullable UUID eyeWorld;
 	/** Entities that may get the exact locator bar position (known to be in sight). */
 	final Set<UUID> shownUuids = ConcurrentHashMap.newKeySet();
 

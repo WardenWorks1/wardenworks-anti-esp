@@ -49,6 +49,8 @@ loom {
 			runDir "run-realworld"
 			vmArg "-Dwardenworks.selftest=true"
 			vmArg "-Dwardenworks.selftest.mode=realworld"
+			// Dig somewhere else: -Pspots=488,856;368,776 (x,z pairs)
+			vmArg "-Dwardenworks.selftest.spots=${project.findProperty('spots') ?: ''}"
 			programArgs "--nogui"
 		}
 		// A normal server with Anti-ESP that keeps running, to see it counted on Discord:

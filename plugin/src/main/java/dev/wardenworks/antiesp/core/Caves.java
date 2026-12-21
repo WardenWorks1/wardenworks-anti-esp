@@ -849,8 +849,10 @@ public final class Caves {
 		for (Viewer v : AntiEsp.VIEWERS.values()) seen += v.caves.shownCount;
 		return String.format(Locale.ROOT,
 				"%d chunks known, %d mapped (%.3f ms each), %d hidden blocks seen by players now, %d blocks revealed, %d aimed at, %d sent ahead; "
-						+ "sight: %d looks, %d lines, %.1fk units, %.1f ms total",
+						+ "sight: %d looks, %d lines, %.1fk units (long-range lines %.1fk in %d casts, %d found around where they landed, "
+						+ "back %.1fk spread %.1fk, aim %.1fk, misses %.1fk), %.1f ms total",
 				known, chunks, classified == 0 ? 0 : classifyNanos / (double) classified / 1e6, seen, revealedBlocks, aimedAtBlocks, aheadBlocks,
-				CaveSight.looks, CaveSight.rays, sightUnits() / 1e3, CaveSight.nanos / 1e6);
+				CaveSight.looks, CaveSight.rays, sightUnits() / 1e3, CaveSight.rayUnits / 1e3, CaveSight.rayCasts, CaveSight.spreadShown,
+				CaveSight.backUnits / 1e3, CaveSight.spreadUnits / 1e3, CaveSight.aimUnits / 1e3, CaveSight.missUnits / 1e3, CaveSight.nanos / 1e6);
 	}
 }
