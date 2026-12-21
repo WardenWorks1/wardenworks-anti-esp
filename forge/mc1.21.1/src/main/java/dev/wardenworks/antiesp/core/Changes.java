@@ -48,6 +48,10 @@ public final class Changes {
 		for (Long2LongOpenHashMap m : LAST.values()) m.values().removeIf(t -> t < olderThan);
 	}
 
+	static void forget(Level level) {
+		LAST.remove(level);
+	}
+
 	public static void clear() {
 		LAST.clear();
 	}

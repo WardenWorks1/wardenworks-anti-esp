@@ -206,6 +206,7 @@ public final class CaveMap implements dev.wardenworks.antiesp.los.Raycast.Occlud
 		long[][] old = see.get(key);
 		if (old != null && Arrays.deepEquals(old, newSee)) return false;
 		version++;
+		changes.mark(Keys.cx(key), Keys.cz(key), AntiEsp.now()); // sight answers from before don't count any more
 		see.put(key, newSee);
 		tops.remove(key);
 		chunks.remove(key);

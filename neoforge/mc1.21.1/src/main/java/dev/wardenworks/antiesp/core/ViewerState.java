@@ -13,6 +13,8 @@ public final class ViewerState {
 	/** What we decided about one entity for this player. */
 	public static final class Pair {
 		final int id;
+		/** The entity itself: a player who respawns keeps their id, but it's a new one. */
+		final net.minecraft.world.entity.Entity of;
 		boolean visible;
 		long lastSeen;
 		long nextCheck;
@@ -23,8 +25,9 @@ public final class ViewerState {
 		long checkedAt = Long.MIN_VALUE / 2;
 		boolean lastResult;
 
-		Pair(int id) {
-			this.id = id;
+		Pair(net.minecraft.world.entity.Entity of) {
+			this.of = of;
+			this.id = of.getId();
 		}
 	}
 
@@ -46,6 +49,10 @@ public final class ViewerState {
 	final Int2ObjectOpenHashMap<Pair> pairs = new Int2ObjectOpenHashMap<>();
 	final PriorityQueue<Pair> pairQueue = new PriorityQueue<>((a, b) -> Long.compare(a.nextCheck, b.nextCheck));
 	int hiddenEntities;
+	/** Things we don't check on their own that are hidden with what they ride. */
+	final it.unimi.dsi.fastutil.ints.IntOpenHashSet hiddenRiders = new it.unimi.dsi.fastutil.ints.IntOpenHashSet();
+	/** Entities whose block breaking cracks this player was sent (and not yet told to take off). */
+	public final it.unimi.dsi.fastutil.ints.IntOpenHashSet cracks = new it.unimi.dsi.fastutil.ints.IntOpenHashSet();
 
 	final Long2ObjectOpenHashMap<Hidden> hiddenBlocks = new Long2ObjectOpenHashMap<>();
 	final Long2ObjectOpenHashMap<LongOpenHashSet> blocksByChunk = new Long2ObjectOpenHashMap<>();
@@ -74,6 +81,8 @@ public final class ViewerState {
 	long @Nullable [] rehide;
 	int rehideNext;
 	long rehideFrom;
+	/** Chunks sent with something hidden before the config changed: sent again even when nothing in them is hidden now. */
+	final LongOpenHashSet redo = new LongOpenHashSet();
 
 	final LineOfSight.Origins origins = new LineOfSight.Origins();
 
@@ -116,10 +125,10 @@ public final class ViewerState {
 		return isBlockHidden(pos.asLong());
 	}
 
-	Pair newPair(int id) {
-		Pair p = new Pair(id);
+	Pair newPair(net.minecraft.world.entity.Entity of) {
+		Pair p = new Pair(of);
 		p.visible = true;
-		pairs.put(id, p);
+		pairs.put(p.id, p);
 		return p;
 	}
 
@@ -169,12 +178,31 @@ public final class ViewerState {
 		}
 	}
 
+	/** What gets hidden changed: every chunk with something hidden in it is worked out and sent again. */
+	void redoHiding() {
+		redo.addAll(blocksByChunk.keySet());
+		for (var e : caves.covered.long2ObjectEntrySet()) {
+			for (long[] b : e.getValue()) {
+				if (b == null) continue;
+				redo.add(e.getLongKey());
+				break;
+			}
+		}
+	}
+
+	boolean hidesAnything() {
+		return hiddenEntities > 0 || !hiddenBlocks.isEmpty() || !caves.covered.isEmpty();
+	}
+
 	/** Forget everything (respawn, new world, login). */
 	void reset() {
 		for (Pair p : pairs.values()) p.dead = true;
 		pairs.clear();
 		pairQueue.clear();
 		hiddenEntities = 0;
+		hiddenRiders.clear();
+		cracks.clear();
+		redo.clear();
 		hiddenBlocks.clear();
 		blocksByChunk.clear();
 		blockQueue.clear();

@@ -450,6 +450,11 @@ final class CaveSight {
 		aim(p, cv, m, eye, changed, late);
 		rays(p, cv, m, eye, changed, late, spare);
 		if (cv.shownCount != shownBefore) cv.urgent = true;
+		// Came to rest a little off from where the fine look was done (too little for a new close look): do it again there.
+		if (cv.fine.started && !cv.fine.active && cv.fine.moved(eye, FINE_MOVE) && cv.resting(eye)) cv.fine.stop();
+		cv.eyeX = eye.x;
+		cv.eyeY = eye.y;
+		cv.eyeZ = eye.z;
 		// Standing still with nothing else to do: the fine look, for slivers the quick lines missed.
 		if (!nearStart && !late && !n.active && !f.active && ++cv.stillTicks >= FINE_WAIT) {
 			int shown0 = cv.shownCount;
@@ -661,6 +666,8 @@ final class CaveSight {
 
 	/** Ticks of standing still (no new close look) before the fine look starts, and its work per tick. */
 	static final int FINE_WAIT = 2, FINE_BUDGET = 60_000;
+	/** The fine look is done again when they come to rest this far from where it was done. */
+	static final double FINE_MOVE = 0.02;
 	/** Points per side the fine look tries (the same grid the tests use). */
 	private static final double[] GRID = {0.05, 0.275, 0.5, 0.725, 0.95};
 

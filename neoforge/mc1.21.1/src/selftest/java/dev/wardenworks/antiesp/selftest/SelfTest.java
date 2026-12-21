@@ -1,5 +1,6 @@
 package dev.wardenworks.antiesp.selftest;
 
+import dev.wardenworks.antiesp.Config;
 import dev.wardenworks.antiesp.core.AntiEsp;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -21,6 +22,7 @@ import net.minecraft.network.protocol.game.ClientboundSoundPacket;
 import net.minecraft.network.syncher.SynchedEntityData;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.sounds.SoundEvents;
 import net.minecraft.sounds.SoundSource;
 import net.minecraft.world.entity.Entity;
@@ -219,12 +221,18 @@ public final class SelfTest {
 			// The strict "only what you can see" checks are for the sight itself: patches (caveRevealGroup) are off except in
 			// groups(), which checks them.
 			then(() -> AntiEsp.config.caveRevealGroup = 0);
+			// Monsters that come at night kill spies halfway through (a dead spy fails whatever is checked next).
+			then(() -> {
+				level.getGameRules().getRule(net.minecraft.world.level.GameRules.RULE_DOMOBSPAWNING).set(false, server);
+				for (net.minecraft.world.entity.Mob e : level.getEntities(net.minecraft.world.level.entity.EntityTypeTest.forClass(net.minecraft.world.entity.Mob.class), x -> true)) e.discard();
+			});
 			if (!only.isEmpty()) {
 				then(() -> AntiEsp.config.hideDelayTicks = 20);
 				for (String part : only.split(",")) {
 					switch (part.trim()) {
 						case "caves" -> caves();
 						case "deepCaves" -> deepCaves();
+						case "fuzzEntities" -> fuzzEntities();
 						case "fuzzBlocks" -> fuzzBlocks();
 						case "lava" -> lava();
 						case "ahead" -> ahead();
@@ -232,6 +240,7 @@ public final class SelfTest {
 						case "teammates" -> teammates();
 						case "groups" -> groups();
 						case "farLook" -> farLook();
+						case "upkeep" -> upkeep();
 						default -> note("unknown part " + part);
 					}
 				}
@@ -491,6 +500,7 @@ public final class SelfTest {
 			teammates();
 			groups();
 			farLook();
+			upkeep();
 			fuzzEntities();
 			fuzzBlocks();
 			performance();
@@ -598,7 +608,7 @@ public final class SelfTest {
 					if (e.distanceToSqr(Vec3.atCenterOf(q)) > far2) continue;
 					seenIt = Truth.anyPartVisible(level, e, q);
 				}
-				if (seenIt || inMargin(q, eyes, seenAir) || (digger && oneAhead(q, eyes))) {
+				if (seenIt || inMargin(q, eyes, seenAir) || (digger && oneAhead(q, eyes)) || lavaClose(s, q)) {
 					ok.add(q);
 					continue;
 				}
@@ -648,6 +658,12 @@ public final class SelfTest {
 					queue.add(n);
 				}
 			}
+			return false;
+		}
+
+		/** Within 6 blocks of where they were while touching lava: sent for real on purpose (see Caves.near). */
+		boolean lavaClose(Spy s, BlockPos q) {
+			for (BlockPos e : s.lavaEyes) if (e.distSqr(q) <= 6 * 6 + 6) return true;
 			return false;
 		}
 
@@ -1857,8 +1873,8 @@ public final class SelfTest {
 		 * second: nothing even partly in sight may still be stone, and aim everywhere again.
 		 */
 		void standAndAim(Spy[] who, java.util.function.Supplier<List<Vec3>> stops, int count, String where) {
-			int[] r = new int[6]; // stops, aimed at, fake, stuck, partly seen still stone, fake after standing
-			List<String> exStuck = new ArrayList<>(), exPartly = new ArrayList<>();
+			int[] r = new int[8]; // stops, aimed at, fake, stuck, partly seen still stone, fake after standing
+			List<String> exStuck = new ArrayList<>(), exPartly = new ArrayList<>(), exNudge = new ArrayList<>();
 			long[] fine = new long[2];
 			then(() -> fine[0] = dev.wardenworks.antiesp.core.Caves.fineUnits());
 			for (int i = 0; i < count; i++) {
@@ -1887,6 +1903,23 @@ public final class SelfTest {
 					r[5] += a[1];
 					r[3] += a[2];
 				});
+				// Shuffling a little (too little for a new close look), then standing still again.
+				for (double[] d : new double[][]{{0.25, 0.25}, {-0.25, -0.25}, {0.25, -0.25}, {-0.25, 0.25}}) {
+					boolean[] moved = {false};
+					then(() -> {
+						if (ii >= stops.get().size()) return;
+						Vec3 at = stops.get().get(ii);
+						net.minecraft.world.phys.AABB box = who[0].player.getBoundingBox();
+						moved[0] = level.noCollision(who[0].player, box.move(at.x + d[0] - who[0].player.getX(), 0, at.z + d[1] - who[0].player.getZ()));
+						if (moved[0]) who[0].moveTo(at.x + d[0], who[0].player.getY(), at.z + d[1], (ii * 47) % 360, 0);
+					});
+					sleep(8);
+					then(() -> {
+						if (!moved[0]) return;
+						r[6]++;
+						r[7] += partlySeenFake(who[0], 23, exNudge);
+					});
+				}
 			}
 			then(() -> {
 				fine[1] = dev.wardenworks.antiesp.core.Caves.fineUnits() - fine[0];
@@ -1894,6 +1927,8 @@ public final class SelfTest {
 						String.format(Locale.ROOT, "%d still fake of %d fake, %d aimed at, %d stops %s", r[3], r[2] + r[5], r[1], r[0], exStuck));
 				check(where + ": standing still a second, nothing even partly in sight is stone (24 blocks, 125 lines a block)", r[4] == 0,
 						String.format(Locale.ROOT, "%d still stone over %d stops, fine look %.0fk units %s", r[4], r[0], fine[1] / 1e3, exPartly));
+				check(where + ": standing still again after a small shuffle, nothing even partly in sight is stone", r[7] == 0,
+						r[7] + " still stone over " + r[6] + " shuffles " + exNudge);
 			});
 		}
 
@@ -2222,6 +2257,225 @@ public final class SelfTest {
 					x.leave();
 					spies.remove(x);
 				}
+			});
+		}
+
+		/** Writes the config file like an admin would, then /antiesp reload. */
+		boolean reloadWith(String text) {
+			try {
+				Files.writeString(AntiEsp.CONFIG_FILE, text);
+			} catch (IOException e) {
+				throw new RuntimeException(e);
+			}
+			return AntiEsp.reload();
+		}
+
+		String configText() {
+			try {
+				return Files.readString(AntiEsp.CONFIG_FILE);
+			} catch (IOException e) {
+				throw new RuntimeException(e);
+			}
+		}
+
+		/** Things that change under a player: riders, dying, cracks, blocks swapped out of sight, the config. */
+		void upkeep() {
+			BlockPos base = at(400, 0, 880);
+			// A copy of a section that gets a block it didn't have yet, with a block list that's just full (1, 16, 256) or not.
+			then(() -> {
+				StringBuilder bad = new StringBuilder();
+				for (int n : new int[] {1, 2, 15, 16, 17, 32, 255, 256, 257, 400}) {
+					LevelChunkSection real = new LevelChunkSection(server.registryAccess().registryOrThrow(net.minecraft.core.registries.Registries.BIOME));
+					for (int i = 0; i < 4096; i++) real.setBlockState(i & 15, i >> 8, i >> 4 & 15, Block.BLOCK_STATE_REGISTRY.byId(1 + i % n), false);
+					BlockState extra = Block.BLOCK_STATE_REGISTRY.byId(5000);
+					try {
+						LevelChunkSection copy = dev.wardenworks.antiesp.core.Caves.copy(real);
+						for (int i = 0; i < 4096; i += 7) copy.setBlockState(i & 15, i >> 8, i >> 4 & 15, extra, false);
+						int wrong = 0, changed = 0;
+						for (int i = 0; i < 4096; i++) {
+							BlockState want = Block.BLOCK_STATE_REGISTRY.byId(1 + i % n);
+							if (copy.getBlockState(i & 15, i >> 8, i >> 4 & 15) != (i % 7 == 0 ? extra : want)) wrong++;
+							if (real.getBlockState(i & 15, i >> 8, i >> 4 & 15) != want) changed++;
+						}
+						if (wrong + changed > 0) bad.append(n).append(" kinds: ").append(wrong).append(" wrong, ").append(changed).append(" changed in the world; ");
+					} catch (RuntimeException e) {
+						bad.append(n).append(" kinds: ").append(e.getMessage()).append("; ");
+					}
+				}
+				check("Swapping blocks in a copy of a chunk section leaves the rest and the world alone", bad.isEmpty(), bad.toString());
+			});
+			Spy[] s = new Spy[2];
+			Entity[] e = new Entity[3];
+			int[] n = new int[2];
+			BlockPos ore = base.offset(26, 2, 28), chest = base.offset(26, 2, 40);
+			then(() -> {
+				for (int cx = (base.getX() - 16) >> 4; cx <= (base.getX() + 64) >> 4; cx++) {
+					for (int cz = (base.getZ() - 16) >> 4; cz <= (base.getZ() + 64) >> 4; cz++) level.getChunk(cx, cz);
+				}
+				quickFill(base, base.offset(40, 12, 50), Blocks.AIR.defaultBlockState());
+				quickFill(base.offset(10, 0, 0), base.offset(10, 10, 16), Blocks.STONE.defaultBlockState()); // a wall
+				quickFill(base.offset(30, 0, 5), base.offset(34, 5, 9), Blocks.STONE.defaultBlockState()); // a sealed box
+				quickFill(base.offset(32, 1, 7), base.offset(32, 2, 7), Blocks.AIR.defaultBlockState());
+				s[0] = spy("Watcher", base.offset(2, 0, 7), -90);
+				s[1] = spy("Rider", base.offset(20, 0, 7), 90);
+				var board = server.getScoreboard();
+				var team = board.addPlayerTeam("upkeep");
+				board.addPlayerToTeam("Watcher", team);
+				board.addPlayerToTeam("Rider", team);
+				e[0] = EntityType.BOAT.create(level);
+				e[0].moveTo(base.getX() + 20.5, base.getY(), base.getZ() + 7.5, 90, 0);
+				level.addFreshEntity(e[0]);
+				s[1].player.startRiding(e[0], true);
+			});
+			waitFor("Riding: a teammate in a boat is shown through walls, with the boat", 0, 40,
+					() -> s[0].known.contains(id(s[1])) && s[0].known.contains(e[0].getId()));
+			every(100, age -> {
+				if (!s[0].known.contains(id(s[1])) || !s[0].known.contains(e[0].getId())) n[0]++;
+			});
+			then(() -> {
+				check("Riding: ...and neither of them flickers", n[0] == 0, n[0] + " of 100 ticks gone");
+				server.getScoreboard().removePlayerTeam(server.getScoreboard().getPlayerTeam("upkeep"));
+			});
+			waitFor("Riding: not teammates any more, both hidden", 0, 60, () -> !s[0].known.contains(id(s[1])) && !s[0].known.contains(e[0].getId()));
+			// Only their name tag shows over the wall: the boat has to come along, not take them away again.
+			then(() -> {
+				quickFill(base.offset(10, 0, 0), base.offset(10, 10, 16), Blocks.AIR.defaultBlockState());
+				quickFill(base.offset(17, 0, 4), base.offset(17, 1, 10), Blocks.STONE.defaultBlockState());
+				level.setBlock(base.offset(2, 0, 7), Blocks.STONE.defaultBlockState(), Block.UPDATE_CLIENTS);
+				place(s[0], base.offset(2, 1, 7), -90);
+				n[0] = 0;
+			});
+			waitFor("Riding: only the name tag over a wall in sight, both shown", 0, 20, () -> s[0].known.contains(id(s[1])) && s[0].known.contains(e[0].getId()));
+			every(100, age -> {
+				if (!s[0].known.contains(id(s[1])) || !s[0].known.contains(e[0].getId())) n[0]++;
+			});
+			then(() -> {
+				check("Riding: ...and neither of them flickers", n[0] == 0, n[0] + " of 100 ticks gone");
+				s[1].player.stopRiding();
+				e[0].discard();
+				quickFill(base.offset(17, 0, 4), base.offset(17, 1, 10), Blocks.AIR.defaultBlockState());
+				place(s[1], base.offset(20, 0, 7), 90);
+			});
+			waitFor("Cracks (setup): the digger is in sight", 0, 10, () -> s[0].known.contains(id(s[1])));
+			then(() -> {
+				s[0].clearLog();
+				level.destroyBlockProgress(id(s[1]), base.offset(21, -1, 7), 3);
+				quickFill(base.offset(10, 0, 0), base.offset(10, 10, 16), Blocks.STONE.defaultBlockState());
+			});
+			waitFor("Cracks (setup): the digger went out of sight", 0, 40, () -> !s[0].known.contains(id(s[1])));
+			then(() -> {
+				level.destroyBlockProgress(id(s[1]), base.offset(21, -1, 7), 6);
+				level.destroyBlockProgress(id(s[1]), base.offset(21, -1, 7), 7);
+				List<ClientboundBlockDestructionPacket> got = s[0].all.stream().map(Spy.Seen::packet)
+						.filter(p -> p instanceof ClientboundBlockDestructionPacket).map(p -> (ClientboundBlockDestructionPacket) p).toList();
+				check("Cracks: taken off once the digger is out of sight, without saying where", got.size() == 2 && got.get(0).getProgress() == 3
+						&& got.get(1).getProgress() == -1 && !got.get(1).getPos().equals(base.offset(21, -1, 7)), got.size() + " packets");
+				quickFill(base.offset(10, 0, 0), base.offset(10, 10, 16), Blocks.AIR.defaultBlockState());
+				// A name tag made of a text display on a mob in the sealed box.
+				Husk h = EntityType.HUSK.create(level);
+				h.moveTo(base.getX() + 32.5, base.getY() + 1, base.getZ() + 7.5, 0, 0);
+				h.setNoAi(true);
+				h.setPersistenceRequired();
+				e[1] = h;
+				e[2] = EntityType.TEXT_DISPLAY.create(level);
+				e[2].moveTo(h.position());
+				level.addFreshEntity(h);
+				level.addFreshEntity(e[2]);
+				e[2].startRiding(h, true);
+			});
+			waitFor("Riding: a text display goes with the hidden mob it rides", 0, 20, () -> !s[0].known.contains(e[1].getId()) && !s[0].known.contains(e[2].getId()));
+			then(() -> e[2].stopRiding());
+			waitFor("Riding: ...and is back once it's off, with nobody moving", 0, 4, () -> s[0].known.contains(e[2].getId()));
+			then(() -> {
+				e[1].discard();
+				e[2].discard();
+				s[1].player.setRespawnPosition(level.dimension(), base.offset(32, 1, 7), 0, true, false);
+			});
+			waitFor("Respawn (setup): in sight before they die", 0, 40, () -> s[0].known.contains(id(s[1])));
+			then(() -> {
+				s[1].die();
+				s[1].respawn();
+				n[0] = 0;
+			});
+			every(40, age -> {
+				if (s[0].known.contains(id(s[1]))) n[0]++;
+			});
+			then(() -> {
+				check("Respawn: someone who died in front of you and respawned in a sealed box isn't sent", n[0] == 0 && base.offset(32, 1, 7).closerThan(s[1].player.blockPosition(), 2),
+						n[0] + " of 40 ticks shown, they're at " + s[1].player.blockPosition().toShortString());
+				s[1].leave();
+				spies.remove(s[1]);
+				// Rock with a bent tunnel, ore at one end, and a sealed room with a chest.
+				quickFill(base.offset(14, 0, 18), base.offset(40, 12, 50), Blocks.STONE.defaultBlockState());
+				quickFill(base.offset(26, 1, 29), base.offset(26, 2, 36), Blocks.AIR.defaultBlockState());
+				quickFill(base.offset(27, 1, 36), base.offset(36, 2, 36), Blocks.AIR.defaultBlockState());
+				quickFill(base.offset(25, 2, 40), base.offset(27, 3, 42), Blocks.AIR.defaultBlockState());
+				level.setBlock(ore, Blocks.DIAMOND_ORE.defaultBlockState(), Block.UPDATE_CLIENTS);
+				level.setBlock(chest, Blocks.CHEST.defaultBlockState(), Block.UPDATE_CLIENTS);
+				place(s[0], base.offset(26, 1, 34), 180);
+			});
+			waitFor("Swapped out of sight (setup): the ore at the end of the tunnel is real", 0, 40, () -> s[0].clientBlock(ore).is(Blocks.DIAMOND_ORE));
+			then(() -> place(s[0], base.offset(35, 1, 36), -90));
+			sleep(20);
+			then(() -> level.setBlock(ore, Blocks.AIR.defaultBlockState(), Block.UPDATE_CLIENTS));
+			sleep(5);
+			then(() -> level.setBlock(ore, dev.wardenworks.antiesp.core.Caves.fill(level, ore.getY()), Block.UPDATE_CLIENTS));
+			sleep(5);
+			then(() -> {
+				check("Swapped out of sight (setup): they didn't get that", s[0].clientBlock(ore).is(Blocks.DIAMOND_ORE), "has " + s[0].clientBlock(ore));
+				place(s[0], base.offset(26, 1, 34), 180);
+			});
+			waitFor("Swapped out of sight: back there, the ore that was mined and filled in is gone", 0, 20, () -> s[0].clientBlock(ore) == level.getBlockState(ore));
+
+			// The config: broken, a comma too many, off and on again.
+			Config[] was = new Config[1];
+			then(() -> {
+				was[0] = AntiEsp.config;
+				String broken = "{ \"enabled\": false, oops";
+				check("Config: a broken file is refused and the settings stay", !reloadWith(broken) && AntiEsp.config == was[0], "");
+				check("Config: ...and the file is left as it was", configText().equals(broken), "");
+				// A setting missing from it, so it would be written again if it could be.
+				String some = "{ \"soundGrid\": 11, \"stats\": false }";
+				reloadWith(some);
+				check("Config: missing settings are filled in and saved, with nothing left behind", AntiEsp.config.soundGrid == 11 && configText().equals(AntiEsp.config.toCommentedJson())
+						&& !Files.exists(AntiEsp.CONFIG_FILE.resolveSibling(AntiEsp.CONFIG_FILE.getFileName() + ".tmp")), "");
+				some = some.replace("11", "12");
+				try {
+					Files.writeString(AntiEsp.CONFIG_FILE, some);
+				} catch (IOException x) {
+					throw new RuntimeException(x);
+				}
+				AntiEsp.CONFIG_FILE.toFile().setWritable(false);
+				boolean read = AntiEsp.reload();
+				check("Config: a read-only file is still used, and left alone", read && AntiEsp.config.soundGrid == 12 && configText().equals(some), "");
+				AntiEsp.CONFIG_FILE.toFile().setWritable(true);
+				String extra = was[0].toCommentedJson().replace("\"minecraft:brewing_stand\"", "\"minecraft:brewing_stand\",");
+				boolean ok = reloadWith(extra);
+				check("Config: a comma too many in a list is fine", ok && AntiEsp.config.hiddenBlocks.equals(was[0].hiddenBlocks), AntiEsp.config.hiddenBlocks.size() + " blocks");
+				// They watched the room being built, so it's real for them until the config changes.
+				reloadWith(was[0].toCommentedJson().replace("\"caveOpenDepth\": 8", "\"caveOpenDepth\": 7"));
+			});
+			waitFor("Config: caveOpenDepth changed and reloaded, the sealed room is worked out again", 0, 60,
+					() -> !s[0].clientBlock(chest).is(Blocks.CHEST) && !s[0].clientBlock(chest.above()).isAir());
+			then(() -> {
+				reloadWith(was[0].toCommentedJson().replace("\"enabled\": true", "\"enabled\": false"));
+			});
+			waitFor("Config: turned off and reloaded, the sealed room and its chest are sent", 0, 60,
+					() -> s[0].clientBlock(chest).is(Blocks.CHEST) && s[0].clientBlock(chest.above()).isAir());
+			waitFor("Config: ...then it really is off", 0, 60, () -> !AntiEsp.active());
+			then(() -> reloadWith(was[0].toCommentedJson()));
+			waitFor("Config: on again and reloaded, they're hidden again", 0, 60,
+					() -> !s[0].clientBlock(chest).is(Blocks.CHEST) && !s[0].clientBlock(chest.above()).isAir() && !s[0].clientHasBlockEntity(chest));
+			then(() -> reloadWith(was[0].toCommentedJson().replace("\"hideCaves\": true", "\"hideCaves\": false")));
+			waitFor("Config: hideCaves off and reloaded, the room's air is sent but not the chest", 0, 60, () -> s[0].clientBlock(chest.above()).isAir());
+			then(() -> {
+				check("Config: ...the chest still isn't", !s[0].clientBlock(chest).is(Blocks.CHEST), "has " + s[0].clientBlock(chest));
+				reloadWith(was[0].toCommentedJson());
+			});
+			waitFor("Config: hideCaves on and reloaded, the room is stone again", 0, 60, () -> !s[0].clientBlock(chest.above()).isAir());
+			then(() -> {
+				s[0].leave();
+				spies.remove(s[0]);
 			});
 		}
 
@@ -2843,6 +3097,7 @@ public final class SelfTest {
 			// counters[viewer][target]
 			int[][][] hiddenRun = new int[1][][], visibleRun = new int[1][][];
 			int[] leaks = new int[1], missed = new int[1], hiddenTicks = new int[1], pairTicks = new int[1], leakExamples = new int[1], missExamples = new int[1];
+			java.util.Map<String, Vec3> lastEye = new java.util.HashMap<>(); // things move one after another in a tick, so sight from here counts too
 			List<String> examples = new ArrayList<>();
 			com.google.gson.JsonArray frames = new com.google.gson.JsonArray();
 			com.google.gson.JsonObject vizE = new com.google.gson.JsonObject();
@@ -2864,6 +3119,10 @@ public final class SelfTest {
 					h.setPersistenceRequired();
 					level.addFreshEntity(h);
 					mobs.add(h);
+				}
+				if (a == null) { // run on its own
+					a = spy("SpyA", min.offset(5, 0, 5), 0);
+					b = spy("SpyB", min.offset(40, 0, 5), 0);
 				}
 				walkers.add(a);
 				walkers.add(b);
@@ -2925,7 +3184,13 @@ public final class SelfTest {
 						double mx = target.getX() - target.xo, my = target.getY() - target.yo, mz = target.getZ() - target.zo;
 						AABB box = target.getBoundingBox().expandTowards(mx * 2, my * 2, mz * 2);
 						double dist = Math.sqrt(box.distanceToSqr(eye));
-						boolean anyVisible = dist <= AntiEsp.config.alwaysVisibleDistance + 0.5 || Truth.boxVisible(level, eye, box);
+						boolean anyVisible = dist <= AntiEsp.config.alwaysVisibleDistance + 0.5 || Truth.boxVisible(level, eye, box)
+								|| target instanceof net.minecraft.world.entity.player.Player && dist < 64 && tagVisible(level, eye, box);
+						Vec3 before = lastEye.get(viewer.name);
+						if (!anyVisible && before != null) {
+							anyVisible = Truth.boxVisible(level, before, box)
+									|| target instanceof net.minecraft.world.entity.player.Player && dist < 64 && tagVisible(level, before, box);
+						}
 						boolean centerVisible = Truth.pointVisible(level, eye, target.getBoundingBox().getCenter());
 						hiddenRun[0][v][t] = anyVisible ? 0 : hiddenRun[0][v][t] + 1;
 						visibleRun[0][v][t] = centerVisible ? visibleRun[0][v][t] + 1 : 0;
@@ -2947,6 +3212,7 @@ public final class SelfTest {
 							}
 						}
 					}
+					lastEye.put(viewer.name, eye);
 				}
 			});
 			then(() -> {
@@ -2978,6 +3244,7 @@ public final class SelfTest {
 			int[] wrongReveal = new int[1], missed = new int[1], buriedLeak = new int[1], revealed = new int[1];
 			List<String> examples = new ArrayList<>();
 			java.util.Map<String, boolean[]> ever = new java.util.HashMap<>();
+			java.util.Map<String, Vec3> lastEye = new java.util.HashMap<>();
 			java.util.Map<String, int[]> run = new java.util.HashMap<>();
 			java.util.Map<String, int[]> firstSeen = new java.util.HashMap<>(), firstShown = new java.util.HashMap<>();
 			java.util.Map<String, com.google.gson.JsonArray> paths = new java.util.HashMap<>();
@@ -2985,6 +3252,9 @@ public final class SelfTest {
 				AntiEsp.config.thirdPersonCameras = false;
 				AntiEsp.config.predictMovement = false;
 				for (int cx = -5; cx <= 2; cx++) for (int cz = -3; cz <= 3; cz++) level.getChunk(((o.getX() - 200) >> 4) + cx, (o.getZ() >> 4) + cz);
+				// Solid ground again under it: an earlier test can leave a hole here, and a barrel next to that isn't buried.
+				fill(min.offset(-2, -3, -2), max.offset(2, -2, 2), Blocks.DIRT.defaultBlockState());
+				fill(min.offset(-2, -1, -2), max.offset(2, -1, 2), Blocks.GRASS_BLOCK.defaultBlockState());
 				maze(min, max, 80, 45);
 				for (int i = 0; i < 40; i++) {
 					BlockPos p;
@@ -3025,7 +3295,10 @@ public final class SelfTest {
 			sleep(60);
 			then(() -> {
 				for (BlockPos p : late) level.setBlock(p, Blocks.CHEST.defaultBlockState(), Block.UPDATE_ALL);
-				for (Spy s : walkers) s.walker = new Walker(this, s, min, max);
+				for (Spy s : walkers) {
+					lastEye.put(s.name, s.player.getEyePosition());
+					s.walker = new Walker(this, s, min, max);
+				}
 			});
 			every(ticks, age -> {
 				List<BlockPos> allChests = new ArrayList<>(chests);
@@ -3041,7 +3314,7 @@ public final class SelfTest {
 						if (!level.getBlockState(p).is(Blocks.CHEST)) continue;
 						double d = Math.sqrt(new AABB(p).distanceToSqr(eye));
 						boolean near = d <= AntiEsp.config.blockAlwaysVisibleDistance + 0.01;
-						if (near || Truth.blockVisible(level, eye, p, false)) ev[i] = true;
+						if (near || Truth.blockVisible(level, eye, p, false) || !ev[i] && Truth.blockVisible(level, lastEye.get(s.name), p, false)) ev[i] = true;
 						rn[i] = Truth.blockVisible(level, eye, p, true) ? rn[i] + 1 : 0;
 						BlockState client = s.clientBlock(p);
 						boolean shown = client != null && client.is(Blocks.CHEST);
@@ -3060,6 +3333,7 @@ public final class SelfTest {
 						BlockState client = s.clientBlock(p);
 						if (client != null && client.is(Blocks.BARREL)) buriedLeak[0]++;
 					}
+					lastEye.put(s.name, eye);
 				}
 			});
 			then(() -> {
@@ -3229,5 +3503,26 @@ public final class SelfTest {
 			}
 			return names.toString();
 		}
+	}
+
+	/** Where a player's name tag is drawn: over the middle of the box, 0.5 to 0.8 above the top, about a block wide. */
+	/** Any of a name tag in sight? The corners of where it can be, and the strip itself, turned to the eye. */
+	static boolean tagVisible(ServerLevel level, Vec3 eye, AABB box) {
+		AABB tag = nameTag(box);
+		if (Truth.boxVisible(level, eye, tag)) return true;
+		Vec3 c = tag.getCenter();
+		double dx = c.x - eye.x, dz = c.z - eye.z, len = Math.sqrt(dx * dx + dz * dz);
+		if (len < 1e-6) return false;
+		for (int i = -4; i <= 4; i++) {
+			for (int j = 0; j <= 2; j++) {
+				if (Truth.pointVisible(level, eye, new Vec3(c.x - dz / len * i / 8, tag.minY + 0.15 * j, c.z + dx / len * i / 8))) return true;
+			}
+		}
+		return false;
+	}
+
+	static AABB nameTag(AABB box) {
+		double cx = (box.minX + box.maxX) / 2, cz = (box.minZ + box.maxZ) / 2;
+		return new AABB(cx - 0.5, box.maxY + 0.5, cz - 0.5, cx + 0.5, box.maxY + 0.8, cz + 0.5);
 	}
 }

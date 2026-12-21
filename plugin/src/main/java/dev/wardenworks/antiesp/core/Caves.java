@@ -263,6 +263,7 @@ public final class Caves {
 	static long[] @Nullable [] cover(Viewer v, CaveMap m, long key, boolean exempt) {
 		CaveView cv = v.caves;
 		long[][] old = cv.covered.remove(key);
+		cv.kept.remove(key);
 		cv.pending.remove(key);
 		cv.pendingCount.remove(key);
 		if (exempt || !on(m)) return null;
@@ -327,6 +328,17 @@ public final class Caves {
 		if (c == null) return false;
 		int s = (y >> 4) - minSection;
 		return s >= 0 && s < c.length && Bits.get(c[s], Bits.index(x, y, z));
+	}
+
+	/** Adds the chunks this player has fill in. */
+	static void coveredChunks(CaveView cv, it.unimi.dsi.fastutil.longs.LongOpenHashSet into) {
+		for (Long2ObjectMap.Entry<long[][]> e : cv.covered.long2ObjectEntrySet()) {
+			for (long[] b : e.getValue()) {
+				if (b == null) continue;
+				into.add(e.getLongKey());
+				break;
+			}
+		}
 	}
 
 	/** Queues the covered ones of these blocks to be sent for real. */
@@ -462,6 +474,8 @@ public final class Caves {
 		sec = sec == null ? new long[Bits.WORDS] : sec.clone();
 		Bits.set(sec, i);
 		c[si] = Bits.compact(sec);
+		cv.kept.add(key);
+		v.removeBlock(Keys.pos(x, y, z)); // a hidden barrel that's gone: it's covered now instead
 		long[] sh = cv.shown.get(Keys.section(x >> 4, y >> 4, z >> 4));
 		if (sh != null && Bits.get(sh, i)) {
 			Bits.clear(sh, i);
@@ -476,6 +490,8 @@ public final class Caves {
 		if (cv.covered.isEmpty()) return false;
 		if (covered(cv, m.minSection, x, y, z)) return true;
 		if (!m.justOpened(Keys.pos(x, y, z)) || ex) return false;
+		// Not hidden from them yet (just out of spectator): they have it for real, so they get the change.
+		if (!cv.covered.containsKey(Keys.chunk(x >> 4, z >> 4))) return false;
 		return keepCovered(v, cv, m, x, y, z);
 	}
 
@@ -667,7 +683,10 @@ public final class Caves {
 			}
 			(any ? resend : drop).add(e.getLongKey());
 		}
-		for (int i = 0; i < drop.size(); i++) cv.covered.remove(drop.getLong(i));
+		for (int i = 0; i < drop.size(); i++) {
+			cv.covered.remove(drop.getLong(i));
+			cv.kept.remove(drop.getLong(i));
+		}
 		int pcx = p.getLocation().getBlockX() >> 4, pcz = p.getLocation().getBlockZ() >> 4;
 		long[] arr = resend.toLongArray();
 		if (arr.length > limit) {
@@ -678,6 +697,7 @@ public final class Caves {
 		World w = p.getWorld();
 		for (int i = 0; i < arr.length && i < limit; i++) {
 			cv.covered.remove(arr[i]);
+			cv.kept.remove(arr[i]);
 			AntiEsp.refresh(w, Keys.cx(arr[i]), Keys.cz(arr[i]));
 		}
 	}
@@ -714,6 +734,7 @@ public final class Caves {
 				for (int s = 0; s < bits.length; s++) if (bits[s] != null) addPending(cv, key, bits.length, s, bits[s], Bits.count(bits[s]));
 				continue;
 			}
+			boolean kept = cv.kept.contains(key);
 			ChunkSnapshot snap = world.getChunkAt(cx, cz).getChunkSnapshot(false, false, false);
 			BitSet light = null;
 			List<PacketWrapper<?>> extra = new ArrayList<>();
@@ -738,7 +759,7 @@ public final class Caves {
 						PacketWrapper<?> te = send == real ? v.takeTile(wx, wy, wz) : null;
 						if (te != null) extra.add(te);
 						// Plain rock that's the same as the fill they got: nothing to send.
-						if (send == fill && te == null) continue;
+						if (send == fill && te == null && !kept) continue;
 						where[k] = Keys.rel(x, y, z);
 						ids[k++] = send;
 						// Light only where a light source lights it (it was left out of the light data they got).

@@ -9,6 +9,8 @@ import org.jetbrains.annotations.Nullable;
 final class CaveView {
 	/** Per sent chunk, per section: blocks this player got as fill. null = none, Bits.FULL = all. */
 	final Long2ObjectOpenHashMap<long[][]> covered = new Long2ObjectOpenHashMap<>();
+	/** Chunks where a covered block isn't fill for this player but what was there before it opened (see Caves.keepCovered). */
+	final it.unimi.dsi.fastutil.longs.LongOpenHashSet kept = new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
 	/** Hidden blocks this player has seen (so they get them for real), per section. */
 	Long2ObjectOpenHashMap<long[]> shown = new Long2ObjectOpenHashMap<>();
 	int shownCount;
@@ -26,6 +28,8 @@ final class CaveView {
 	double aimLx, aimLy, aimLz;
 	/** Ticks since the close look was last started (how long the player has been standing still). */
 	int stillTicks;
+	/** Where the eye was last tick. */
+	double eyeX, eyeY, eyeZ;
 	/** Blocks that just opened up where this player can see (dug out, exploded): looked at from next tick on. */
 	final LongArrayList opened = new LongArrayList();
 	/** Blocks known to be in this player's sight (they aimed at them): the next look goes on from them. */
@@ -77,6 +81,12 @@ final class CaveView {
 		return near.active || far.active;
 	}
 
+	/** Hardly moved since last tick. */
+	boolean resting(Vec eye) {
+		double dx = eye.x - eyeX, dy = eye.y - eyeY, dz = eye.z - eyeZ;
+		return dx * dx + dy * dy + dz * dz < 0.01 * 0.01;
+	}
+
 	void resetRegion() {
 		shown = new Long2ObjectOpenHashMap<>();
 		shownCount = 0;
@@ -99,6 +109,7 @@ final class CaveView {
 	void reset() {
 		resetRegion();
 		covered.clear();
+		kept.clear();
 		pending.clear();
 		pendingCount.clear();
 		world = null;

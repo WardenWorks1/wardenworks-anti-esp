@@ -67,7 +67,7 @@ public final class Teammates {
 
 	/** They hurt each other (a hit, or an arrow and the like): not teammates, and not for a while. */
 	static void hurtEachOther(UUID a, UUID b, long now) {
-		if (a.equals(b)) return;
+		if (a.equals(b) || AntiEsp.config.teammateDistance <= 0 || AntiEsp.config.teammateMinutes <= 0) return;
 		Bond bond = BONDS.computeIfAbsent(Key.of(a, b), x -> new Bond());
 		bond.ticks = 0;
 		bond.mates = false;
@@ -80,7 +80,7 @@ public final class Teammates {
 		if (BONDS.isEmpty() || viewer.uuid.equals(target)) return false;
 		double d = AntiEsp.config.teammateDistance;
 		Viewer t = AntiEsp.VIEWERS.get(target);
-		if (d <= 0 || t == null || viewer.eyeWorld == null || !viewer.eyeWorld.equals(t.eyeWorld) || dist2(viewer, t) > d * d) return false;
+		if (d <= 0 || AntiEsp.config.teammateMinutes <= 0 || t == null || viewer.eyeWorld == null || !viewer.eyeWorld.equals(t.eyeWorld) || dist2(viewer, t) > d * d) return false;
 		Bond b = BONDS.get(Key.of(viewer.uuid, target));
 		return b != null && b.mates;
 	}

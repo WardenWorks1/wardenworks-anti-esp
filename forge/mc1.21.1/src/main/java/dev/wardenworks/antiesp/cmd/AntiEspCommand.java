@@ -50,7 +50,10 @@ public final class AntiEspCommand {
 	}
 
 	private static int reload(CommandContext<CommandSourceStack> ctx) {
-		AntiEsp.reload();
+		if (!AntiEsp.reload()) {
+			ctx.getSource().sendFailure(Component.literal("Couldn't read the config, so nothing changed. The server log says what's wrong with it."));
+			return 0;
+		}
 		ctx.getSource().sendSuccess(() -> header("config reloaded."), true);
 		return 1;
 	}

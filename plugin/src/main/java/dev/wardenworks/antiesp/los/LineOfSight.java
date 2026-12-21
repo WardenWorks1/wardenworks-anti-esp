@@ -148,6 +148,82 @@ public final class LineOfSight {
 		return anyRay(occ, o, allOrigins ? o.count : 1, pts, n);
 	}
 
+	/** Grid points on a player's box are at most this far apart, so a strip of them round a corner still gets a point. */
+	private static final double PLAYER_GRID = 0.5;
+	/** Half the width of a name tag we look for (a short name is about a block wide). */
+	private static final double TAG_HALF_WIDTH = 0.5;
+
+	/**
+	 * For players. The quick look (center + corners) first, then a grid of points over every face of the box turned
+	 * toward a camera, so a player only partly in sight (round a corner, over a block, through a gap) still counts.
+	 * Then the name tag: a strip from tagBottom to tagTop over the middle, as wide as a short name, facing the camera.
+	 * tagTop <= tagBottom means no name tag. Points inside solid blocks are skipped, so a player fully behind a wall
+	 * is still hidden.
+	 */
+	public static boolean canSeePlayerBox(Origins o, Raycast.Occluder occ,
+			double minX, double minY, double minZ, double maxX, double maxY, double maxZ,
+			double tagBottom, double tagTop, boolean allOrigins) {
+		if (canSeeEntityBox(o, occ, minX, minY, minZ, maxX, maxY, maxZ, 2, allOrigins)) return true;
+		double cx = (minX + maxX) / 2, cz = (minZ + maxZ) / 2;
+		int nx = steps(maxX - minX), ny = steps(maxY - minY), nz = steps(maxZ - minZ);
+		int origins = allOrigins ? o.count : 1;
+		for (int k = 0; k < origins; k++) {
+			double ox = o.xyz[k * 3], oy = o.xyz[k * 3 + 1], oz = o.xyz[k * 3 + 2];
+			// Sides facing the camera (x and z), then the top or the bottom.
+			if (ox < minX && gridFace(occ, ox, oy, oz, 0, minX, minY, maxY, ny, minZ, maxZ, nz)) return true;
+			if (ox > maxX && gridFace(occ, ox, oy, oz, 0, maxX, minY, maxY, ny, minZ, maxZ, nz)) return true;
+			if (oz < minZ && gridFace(occ, ox, oy, oz, 2, minZ, minY, maxY, ny, minX, maxX, nx)) return true;
+			if (oz > maxZ && gridFace(occ, ox, oy, oz, 2, maxZ, minY, maxY, ny, minX, maxX, nx)) return true;
+			if (oy > maxY && gridFace(occ, ox, oy, oz, 1, maxY, minX, maxX, nx, minZ, maxZ, nz)) return true;
+			if (oy < minY && gridFace(occ, ox, oy, oz, 1, minY, minX, maxX, nx, minZ, maxZ, nz)) return true;
+			if (tagTop > tagBottom) {
+				double dx = cx - ox, dz = cz - oz, len = Math.sqrt(dx * dx + dz * dz);
+				double px = len > 1e-6 ? -dz / len : 1, pz = len > 1e-6 ? dx / len : 0;
+				for (int j = 0; j < 2; j++) {
+					double y = j == 0 ? tagBottom : tagTop;
+					for (int i = -1; i <= 1; i++) {
+						double x = cx + px * TAG_HALF_WIDTH * i, z = cz + pz * TAG_HALF_WIDTH * i;
+						if (inside(occ, x, y, z)) continue;
+						if (Raycast.clear(occ, ox, oy, oz, x, y, z)) return true;
+					}
+				}
+			}
+		}
+		return false;
+	}
+
+	private static int steps(double len) {
+		return Math.max(1, (int) Math.ceil(len / PLAYER_GRID - 1e-9));
+	}
+
+	/** A grid on one face: `plane` on `axis`, (a0..a1 in na steps) x (b0..b1 in nb steps) along the face. */
+	private static boolean gridFace(Raycast.Occluder occ, double ox, double oy, double oz, int axis, double plane,
+			double a0, double a1, int na, double b0, double b1, int nb) {
+		for (int i = 0; i <= na; i++) {
+			double a = a0 + (a1 - a0) * i / na;
+			for (int j = 0; j <= nb; j++) {
+				double b = b0 + (b1 - b0) * j / nb;
+				double x, y, z;
+				if (axis == 0) {
+					x = plane;
+					y = a;
+					z = b;
+				} else if (axis == 1) {
+					x = a;
+					y = plane;
+					z = b;
+				} else {
+					x = b;
+					y = a;
+					z = plane;
+				}
+				if (inside(occ, x, y, z)) continue;
+				if (Raycast.clear(occ, ox, oy, oz, x, y, z)) return true;
+			}
+		}
+		return false;
+	}
+
 	/**
 	 * For blocks (chests, barrels...). Only faces turned toward the camera count, and points sit just
 	 * outside the face so the block itself (a barrel is a full block) doesn't block its own rays.

@@ -37,8 +37,10 @@ import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerWa
 import io.github.retrooper.packetevents.util.SpigotConversionUtil;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Queue;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import org.bukkit.entity.EntityType;
 
 /**
@@ -87,6 +89,8 @@ public final class PacketHandler extends PacketListenerAbstract {
 				v.playerIds.clear();
 				v.retrack.clear();
 				v.shownUuids.clear();
+				v.held.clear();
+				if (type == PacketType.Play.Server.JOIN_GAME) v.waypoints.clear();
 				v.queue.add(Viewer.RESET);
 				return;
 			}
@@ -94,6 +98,8 @@ public final class PacketHandler extends PacketListenerAbstract {
 			if (v == null) return;
 			if (HELD.contains(type)) {
 				hold(event, v, type);
+			} else if (type == PacketType.Play.Server.PARTICLE) {
+				if (v.hasCovered && !v.exemptNow) particles(event, v);
 			} else if (type == PacketType.Play.Server.SPAWN_ENTITY) {
 				spawn(event, v);
 			} else if (type == PacketType.Play.Server.DESTROY_ENTITIES) {
@@ -132,7 +138,27 @@ public final class PacketHandler extends PacketListenerAbstract {
 		v.queue.add(w);
 	}
 
+	/** Particles are held too: ones inside a hidden cave would give it away. */
+	private static void particles(PacketSendEvent event, Viewer v) {
+		Object buf = event.getByteBuf();
+		int at = ByteBufHelper.readerIndex(buf);
+		double x, y, z;
+		try {
+			ByteBufHelper.readBoolean(buf);
+			if (AntiEsp.particleFlags == 2) ByteBufHelper.readBoolean(buf);
+			x = ByteBufHelper.readDouble(buf);
+			y = ByteBufHelper.readDouble(buf);
+			z = ByteBufHelper.readDouble(buf);
+		} finally {
+			ByteBufHelper.readerIndex(buf, at);
+		}
+		Object copy = event.getFullBufferClone();
+		event.setCancelled(true);
+		v.queue.add(new Viewer.Particles(Keys.floor(x), Keys.floor(y), Keys.floor(z), copy));
+	}
+
 	private static void spawn(PacketSendEvent event, Viewer v) {
+		int start = ByteBufHelper.readerIndex(event.getByteBuf());
 		WrapperPlayServerSpawnEntity w = new WrapperPlayServerSpawnEntity(event);
 		int eid = w.getEntityId();
 		EntityType bt;
@@ -146,17 +172,23 @@ public final class PacketHandler extends PacketListenerAbstract {
 		UUID uuid = w.getUUID().orElse(null);
 		if (v.exemptNow || !AntiEsp.config.enabled || AntiEsp.paused) {
 			setState(v, eid, Viewer.VISIBLE);
-			v.queue.add(new Viewer.Request(eid, uuid, true));
+			v.queue.add(new Viewer.Request(eid, uuid, true, null));
 			return;
 		}
 		Byte state = v.net.get(eid);
 		if (state != null && state == Viewer.VISIBLE) return; // shown on purpose
+		Queue<Object> held = new ConcurrentLinkedQueue<>();
+		ByteBufHelper.readerIndex(event.getByteBuf(), start); // reading it above moved this
+		held.add(event.getFullBufferClone());
 		event.setCancelled(true);
+		v.user = event.getUser();
 		setState(v, eid, Viewer.PENDING);
-		v.queue.add(new Viewer.Request(eid, uuid, false));
+		v.held.put(eid, held);
+		v.queue.add(new Viewer.Request(eid, uuid, false, held));
 	}
 
 	static void setState(Viewer v, int eid, byte state) {
+		if (state != Viewer.PENDING) v.held.remove(eid);
 		v.net.put(eid, state);
 		if (state == Viewer.VISIBLE) v.blocked.remove(eid);
 		else v.blocked.add(eid);
@@ -179,6 +211,7 @@ public final class PacketHandler extends PacketListenerAbstract {
 			if (state != null && state == Viewer.HIDDEN) continue; // our own hide: the tick still follows it
 			v.net.remove(eid);
 			v.blocked.remove(eid);
+			v.held.remove(eid);
 			v.playerIds.remove(eid);
 			gone[g++] = eid;
 		}
@@ -218,13 +251,26 @@ public final class PacketHandler extends PacketListenerAbstract {
 
 	/** Locator bar: a player we don't know to be in sight only shows as a direction. */
 	private static void waypoint(PacketSendEvent event, Viewer v) {
-		if (!AntiEsp.config.protectLocatorBar || !AntiEsp.config.hide.players || v.exemptNow || AntiEsp.paused) return;
 		WrapperPlayServerWaypoint w = new WrapperPlayServerWaypoint(event);
 		TrackedWaypoint wp = w.getWaypoint();
 		if (wp == null || wp.getIdentifier() == null || !wp.getIdentifier().isLeft()) return;
 		UUID target = wp.getIdentifier().getLeft();
-		if (target == null || v.shownUuids.contains(target)) return;
+		if (target == null) return;
+		if (w.getOperation() == WrapperPlayServerWaypoint.Operation.UNTRACK) {
+			v.waypoints.remove(target);
+			return;
+		}
 		WaypointInfo info = wp.getInfo();
+		boolean exact = !AntiEsp.config.protectLocatorBar || !AntiEsp.config.hide.players || v.exemptNow || AntiEsp.paused
+				|| v.shownUuids.contains(target);
+		int kind = info instanceof Vec3iWaypointInfo ? 1 : info instanceof ChunkWaypointInfo ? 2 : 3;
+		Integer last = v.waypoints.put(target, exact ? kind : 3);
+		// The client ignores an update of another kind than it has (it would keep the old spot): send it as a new one then.
+		if (last != null && last != (exact ? kind : 3) && w.getOperation() == WrapperPlayServerWaypoint.Operation.UPDATE) {
+			w.setOperation(WrapperPlayServerWaypoint.Operation.TRACK);
+			event.markForReEncode(true);
+		}
+		if (exact) return;
 		double tx, tz;
 		if (info instanceof Vec3iWaypointInfo vi) {
 			tx = vi.getPosition().getX() + 0.5;
@@ -235,7 +281,7 @@ public final class PacketHandler extends PacketListenerAbstract {
 		} else {
 			return; // already direction only (or nothing)
 		}
-		float angle = (float) Math.atan2(tz - v.eyeZ, tx - v.eyeX);
+		float angle = (float) Math.atan2(v.eyeX - tx, tz - v.eyeZ); // same as the game: a yaw, 0 = south
 		w.setWaypoint(new TrackedWaypoint(wp.getIdentifier(), wp.getIcon(), new AzimuthWaypointInfo(angle)));
 		event.markForReEncode(true);
 	}
@@ -244,6 +290,8 @@ public final class PacketHandler extends PacketListenerAbstract {
 		if (!v.blocked.isEmpty()) {
 			int eid = peekVarInt(event);
 			if (v.blocked.contains(eid)) {
+				Queue<Object> held = v.held.get(eid);
+				if (held != null) held.add(event.getFullBufferClone());
 				event.setCancelled(true);
 				return;
 			}

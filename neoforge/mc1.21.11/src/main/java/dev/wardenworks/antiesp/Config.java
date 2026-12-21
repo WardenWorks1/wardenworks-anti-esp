@@ -3,12 +3,14 @@ package dev.wardenworks.antiesp;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.stream.JsonReader;
+import dev.wardenworks.antiesp.core.AntiEsp;
 import java.io.IOException;
 import java.io.Reader;
 import java.io.StringReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -78,18 +80,44 @@ public final class Config {
 
 	public static Config load(Path file) throws IOException {
 		Config c = new Config();
+		String before = null;
 		if (Files.exists(file)) {
-			try (Reader r = new StringReader(Files.readString(file, StandardCharsets.UTF_8))) {
+			before = Files.readString(file, StandardCharsets.UTF_8);
+			try (Reader r = new StringReader(before)) {
 				JsonReader jr = new JsonReader(r);
 				jr.setLenient(true); // allows // comments
 				Config read = GSON.fromJson(jr, Config.class);
 				if (read != null) c = read;
 			}
 		}
+		String id = c.statsServerId;
 		c.fix();
-		Files.createDirectories(file.getParent());
-		Files.writeString(file, c.toCommentedJson(), StandardCharsets.UTF_8);
+		String now = c.toCommentedJson();
+		if (now.equals(before)) return c;
+		try {
+			save(file, now);
+		} catch (IOException e) {
+			// Read-only, or the disk is full: the settings were read fine, so they're used.
+			AntiEsp.LOG.warn("[Anti-ESP] Couldn't save {}: {}", file, e.toString());
+			if (!c.statsServerId.equals(id)) c.stats = false; // a new id every start would count this server again and again
+		}
 		return c;
+	}
+
+	/** Written next to it first, then moved over it: a crash or a full disk halfway never costs them their settings. */
+	private static void save(Path file, String text) throws IOException {
+		Files.createDirectories(file.getParent());
+		if (Files.exists(file)) {
+			if (!Files.isWritable(file)) throw new IOException("the file is read-only");
+			file = file.toRealPath(); // a link stays a link
+		}
+		Path tmp = file.resolveSibling(file.getFileName() + ".tmp");
+		try {
+			Files.writeString(tmp, text, StandardCharsets.UTF_8);
+			Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING);
+		} finally {
+			Files.deleteIfExists(tmp);
+		}
 	}
 
 	private void fix() {
@@ -97,6 +125,10 @@ public final class Config {
 		if (hiddenBlocks == null) hiddenBlocks = new ArrayList<>(DEFAULT_BLOCKS);
 		if (disabledWorlds == null) disabledWorlds = new ArrayList<>();
 		if (caveWorlds == null) caveWorlds = new ArrayList<>(List.of("minecraft:overworld"));
+		// A comma after the last one in a list reads as an empty entry.
+		hiddenBlocks.removeIf(java.util.Objects::isNull);
+		disabledWorlds.removeIf(java.util.Objects::isNull);
+		caveWorlds.removeIf(java.util.Objects::isNull);
 		caveOpenDepth = (int) clamp(caveOpenDepth, 2, 12);
 		caveEntranceDistance = (int) clamp(caveEntranceDistance, 0, 48);
 		caveRevealDistance = (int) clamp(caveRevealDistance, 0, 8);
@@ -117,6 +149,12 @@ public final class Config {
 		entityPadding = clamp(entityPadding, 0, 2);
 		soundGrid = (int) clamp(soundGrid, 2, 64);
 		tickBudgetMs = clamp(tickBudgetMs, 0.5, 40);
+	}
+
+	/** The settings that decide what's hidden: when one changes, what players already have is out of date. */
+	public String hiding() {
+		return GSON.toJson(java.util.Arrays.asList(enabled, GSON.toJson(hide), hideBlocks, hiddenBlocks, hideCaves, caveWorlds, caveOpenDepth, disabledWorlds,
+				bypassPermission));
 	}
 
 	private static double clamp(double v, double lo, double hi) {

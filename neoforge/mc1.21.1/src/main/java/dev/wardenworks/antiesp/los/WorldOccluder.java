@@ -38,6 +38,13 @@ public final class WorldOccluder implements Raycast.Occluder {
 		java.util.Arrays.fill(chunks, null);
 	}
 
+	/** This chunk loaded or unloaded: don't go by what was read before. */
+	public void forget(int cx, int cz) {
+		int slot = (cx * 31 + cz) & (CACHE - 1);
+		present[slot] = false;
+		chunks[slot] = null;
+	}
+
 	public @Nullable LevelChunk chunk(int cx, int cz) {
 		long key = ((long) cx << 32) ^ (cz & 0xffffffffL);
 		int slot = (int) ((cx * 31 + cz) & (CACHE - 1));

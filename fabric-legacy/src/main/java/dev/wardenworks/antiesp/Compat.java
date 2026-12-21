@@ -64,7 +64,13 @@ public final class Compat {
 		//#if MC >= 1.21.2
 		return s.copy();
 		//#else
-		return new LevelChunkSection(s.getStates().copy(), s.getBiomes());
+		// The copy that comes with 1.21.1 stays tied to the real section: the first block that's new to it is added there
+		// instead, and the copy ends up broken. Written out and read back in, it stands on its own.
+		net.minecraft.network.FriendlyByteBuf buf = new net.minecraft.network.FriendlyByteBuf(io.netty.buffer.Unpooled.buffer(s.getStates().getSerializedSize()));
+		s.getStates().write(buf);
+		PalettedContainer<BlockState> out = new PalettedContainer<>(Block.BLOCK_STATE_REGISTRY, net.minecraft.world.level.block.Blocks.AIR.defaultBlockState(), PalettedContainer.Strategy.SECTION_STATES);
+		out.read(buf);
+		return new LevelChunkSection(out, s.getBiomes());
 		//#endif
 	}
 

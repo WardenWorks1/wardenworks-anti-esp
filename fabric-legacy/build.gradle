@@ -228,7 +228,8 @@ subprojects {
 		modImplementation "net.fabricmc:fabric-loader:${rootProject.loader_version}"
 		modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
 		// LuckPerms and other permission mods talk to us through this tiny API. It's bundled in the jar.
-		modImplementation include("me.lucko:fabric-permissions-api:${project.permissions_api_version}")
+		// Without what it asks for: that's a newer Fabric API than 1.21.1's, and a test server won't start with a mix.
+		modImplementation(include("me.lucko:fabric-permissions-api:${project.permissions_api_version}")) { transitive = false }
 		compileOnly "org.jspecify:jspecify:1.0.0"
 		selftestCompileOnly "org.jspecify:jspecify:1.0.0"
 

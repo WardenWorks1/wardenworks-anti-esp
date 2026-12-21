@@ -89,6 +89,8 @@ final class Spy {
 	Runnable walker;
 	/** Every eye position the player had, in order (repeats left out): "could they have seen it" checks use these. */
 	final List<net.minecraft.world.phys.Vec3> eyes = new ArrayList<>();
+	/** The blocks their eyes were in while they touched lava: everything within 6 blocks is sent for real then. */
+	final java.util.Set<net.minecraft.core.BlockPos> lavaEyes = new java.util.LinkedHashSet<>();
 	/** When each chunk was last received (server tick). */
 	final it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap chunkTick = new it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap();
 
@@ -96,6 +98,7 @@ final class Spy {
 		if (player == null || player.isRemoved()) return;
 		net.minecraft.world.phys.Vec3 e = player.getEyePosition();
 		if (eyes.isEmpty() || eyes.get(eyes.size() - 1).distanceToSqr(e) > 1e-6) eyes.add(e);
+		if (dev.wardenworks.antiesp.core.Caves.inLava(player)) lavaEyes.add(net.minecraft.core.BlockPos.containing(e));
 	}
 
 	private final List<Runnable> pendingAcks = new ArrayList<>();
@@ -109,8 +112,20 @@ final class Spy {
 		this.biomes = server.registryAccess().registryOrThrow(net.minecraft.core.registries.Registries.BIOME);
 	}
 
+	private static UUID profileId(String name) {
+		return UUID.nameUUIDFromBytes(("spy:" + name).getBytes());
+	}
+
 	void join(ServerLevel level, double x, double y, double z, float yaw, float pitch) {
-		GameProfile profile = new GameProfile(UUID.nameUUIDFromBytes(("spy:" + name).getBytes()), name);
+		GameProfile profile = new GameProfile(profileId(name), name);
+		// The test world keeps players, and one that joins dead, hurt or in armor from an earlier run breaks the checks.
+		try {
+			java.nio.file.Path saved = server.getWorldPath(net.minecraft.world.level.storage.LevelResource.PLAYER_DATA_DIR);
+			java.nio.file.Files.deleteIfExists(saved.resolve(profileId(name) + ".dat"));
+			java.nio.file.Files.deleteIfExists(saved.resolve(profileId(name) + ".dat_old"));
+		} catch (java.io.IOException e) {
+			throw new java.io.UncheckedIOException(e);
+		}
 		player = new ServerPlayer(server, level, profile, CLIENT);
 		player.moveTo(x, y, z, yaw, pitch);
 		server.getPlayerList().placeNewPlayer(conn, player, new CommonListenerCookie(profile, 0, CLIENT, false));

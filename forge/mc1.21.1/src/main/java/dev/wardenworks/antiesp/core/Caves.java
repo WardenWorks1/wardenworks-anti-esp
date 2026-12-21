@@ -56,6 +56,12 @@ public final class Caves {
 
 	static void clear() {
 		MAPS.clear();
+		CaveSight.newTick(); // it holds on to the last map
+	}
+
+	static void forget(ServerLevel level) {
+		MAPS.remove(level);
+		CaveSight.newTick();
 	}
 
 	static boolean on(ServerLevel level) {
@@ -307,6 +313,8 @@ public final class Caves {
 		CaveView cv = v.caves;
 		long key = chunk.getPos().toLong();
 		long[][] old = cv.covered.remove(key);
+		if (v.redo.remove(key)) old = null; // the config changed: hidden from scratch
+		cv.kept.remove(key);
 		cv.pending.remove(key);
 		cv.pendingCount.remove(key);
 		CaveMap m = exempt ? null : map(level);
@@ -348,7 +356,13 @@ public final class Caves {
 	}
 
 	static LevelChunkSection copySection(LevelChunkSection s) {
-		return new LevelChunkSection(s.getStates().copy(), s.getBiomes());
+		// The copy that comes with 1.21.1 stays tied to the real section: the first block that's new to it is added there
+		// instead, and the copy ends up broken. Written out and read back in, it stands on its own.
+		FriendlyByteBuf buf = new FriendlyByteBuf(Unpooled.buffer(s.getStates().getSerializedSize()));
+		s.getStates().write(buf);
+		PalettedContainer<BlockState> out = new PalettedContainer<>(net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY, net.minecraft.world.level.block.Blocks.AIR.defaultBlockState(), PalettedContainer.Strategy.SECTION_STATES);
+		out.read(buf);
+		return new LevelChunkSection(out, s.getBiomes());
 	}
 
 	/** A copy of the section with the covered blocks swapped for fill. */
@@ -532,6 +546,8 @@ public final class Caves {
 		sec = sec == null ? new long[Bits.WORDS] : sec.clone(); // may be shared: never changed in place
 		Bits.set(sec, i);
 		c[si] = Bits.compact(sec);
+		cv.kept.add(ChunkPos.asLong(x >> 4, z >> 4));
+		AntiEsp.view(p).removeBlock(BlockPos.asLong(x, y, z)); // a hidden barrel that's gone: it's covered now instead
 		// They don't have it for real any more: when it comes into sight it has to be sent again.
 		long[] sh = cv.shown.get(SectionPos.asLong(x >> 4, y >> 4, z >> 4));
 		if (sh != null && Bits.get(sh, i)) {
@@ -549,6 +565,8 @@ public final class Caves {
 		if (covered(cv, minSection, pos.getX(), pos.getY(), pos.getZ())) return true;
 		CaveMap m = MAPS.get(viewer.serverLevel());
 		if (m == null || !m.justOpened(pos.asLong())) return false;
+		// Not hidden from them yet (just out of spectator): they have it for real, so they get the change.
+		if (!cv.covered.containsKey(ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4))) return false;
 		ViewerState v = AntiEsp.view(viewer);
 		if (AntiEsp.exempt(viewer, v)) return false;
 		return keepCovered(viewer, cv, m, pos.getX(), pos.getY(), pos.getZ());
@@ -874,6 +892,7 @@ public final class Caves {
 				resentChunks++;
 				continue;
 			}
+			boolean kept = cv.kept.contains(key);
 			LevelChunkSection[] sections = chunk.getSections();
 			BitSet light = null;
 			List<Packet<?>> extra = new ArrayList<>();
@@ -897,7 +916,7 @@ public final class Caves {
 						BlockPos pos = new BlockPos((cx << 4) + x, y0 + y, (cz << 4) + z);
 						BlockState send = AntiEsp.revealState(p, v, pos, real);
 						// Plain rock that's the same as the fill they got: nothing to send.
-						if (send == fill && !real.hasBlockEntity()) continue;
+						if (send == fill && !real.hasBlockEntity() && !kept) continue;
 						where[k] = (short) (x << 8 | z << 4 | y);
 						states[k++] = send;
 						if (send == real && real.hasBlockEntity()) {

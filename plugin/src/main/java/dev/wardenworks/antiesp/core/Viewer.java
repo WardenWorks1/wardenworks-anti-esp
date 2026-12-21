@@ -10,6 +10,7 @@ import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import java.util.ArrayList;
 import java.util.PriorityQueue;
+import java.util.Queue;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -32,7 +33,15 @@ public final class Viewer {
 	static final Object RESET = new Object();
 
 	/** The network thread saw a hideable entity it has no answer for: decide, and resend it if it's in sight. */
-	record Request(int id, @Nullable UUID uuid, boolean shown) {
+	record Request(int id, @Nullable UUID uuid, boolean shown, @Nullable Queue<Object> held) {
+	}
+
+	/** Particles from this spot, as the packet they came in. */
+	record Particles(int x, int y, int z, Object packet) {
+	}
+
+	/** A held spawn of something the server has no entity for: sent on after `at`, unless it's gone by then. */
+	record Unknown(int id, Queue<Object> held, long at) {
 	}
 
 	/** Entities the client was told to forget. */
@@ -51,6 +60,12 @@ public final class Viewer {
 	final ConcurrentHashMap<Integer, Byte> net = new ConcurrentHashMap<>();
 	/** The HIDDEN and PENDING ones of `net`: every packet about them is dropped. */
 	final Set<Integer> blocked = ConcurrentHashMap.newKeySet();
+	/** The packets of PENDING entities (spawn first), in case they have to go out after all. */
+	final ConcurrentHashMap<Integer, Queue<Object>> held = new ConcurrentHashMap<>();
+	/** Locator bar: what kind of position the client last got per player (see PacketHandler.waypoint). */
+	final ConcurrentHashMap<UUID, Integer> waypoints = new ConcurrentHashMap<>();
+	/** They have hidden caves, so particles have to be checked. */
+	volatile boolean hasCovered;
 	/** Player entities this client knows of (for health and the locator bar). */
 	final Set<Integer> playerIds = ConcurrentHashMap.newKeySet();
 	final ConcurrentHashMap<UUID, Integer> idOfUuid = new ConcurrentHashMap<>();
@@ -66,8 +81,20 @@ public final class Viewer {
 
 	/** Blocks packets taken off `queue` but not handled yet (the player is between worlds). Tick only. */
 	final java.util.ArrayDeque<Object> backlog = new java.util.ArrayDeque<>();
+	/** Held spawns with no entity behind them (another plugin's packet-only NPC, say). Tick only. */
+	final ArrayList<Unknown> unknown = new ArrayList<>();
+	/** An entity whose surroundings aren't known yet, and since when it's waiting. */
+	record Waiting(Request request, long since) {
+	}
+
+	/** Spawns held until the chunks up to them are known (just after joining, dying, a teleport). Tick only. */
+	final ArrayList<Waiting> waiting = new ArrayList<>();
+	/** Entities whose block breaking cracks this player was sent (and not yet told to take off). Tick only. */
+	final it.unimi.dsi.fastutil.ints.IntOpenHashSet cracks = new it.unimi.dsi.fastutil.ints.IntOpenHashSet();
 	/** Entities this player was told to forget through Bukkit's hideEntity (shown again when they're done with). */
 	final Set<UUID> hiddenUuids = new java.util.HashSet<>();
+	/** Riders hidden along with the entity they ride (name tag displays and the like), and that entity. Also in hiddenUuids. */
+	final java.util.HashMap<UUID, UUID> riders = new java.util.HashMap<>();
 
 	// ---------------------------------------------------------------- the player's tick only
 
@@ -84,6 +111,7 @@ public final class Viewer {
 		long checkedAt = Long.MIN_VALUE / 2;
 		boolean lastResult;
 		double lastX, lastY, lastZ;
+		long lastTick;
 		boolean hasLast;
 
 		Pair(int id) {
@@ -258,6 +286,9 @@ public final class Viewer {
 		for (Pair p : pairs.values()) p.dead = true;
 		pairs.clear();
 		pairQueue.clear();
+		unknown.clear();
+		waiting.clear();
+		cracks.clear();
 		hiddenEntities = 0;
 		anchored = false;
 		epoch++;

@@ -9,10 +9,13 @@ import java.io.StringReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Objects;
 import java.util.UUID;
+import java.util.logging.Logger;
 
 /** config/wardenworks-anti-esp.json. Comments are allowed. Missing settings get their default. */
 public final class Config {
@@ -87,8 +90,19 @@ public final class Config {
 			}
 		}
 		c.fix();
-		Files.createDirectories(file.getParent());
-		Files.writeString(file, c.toCommentedJson(), StandardCharsets.UTF_8);
+		String text = c.toCommentedJson();
+		try {
+			if (!Files.exists(file) || !Files.readString(file, StandardCharsets.UTF_8).equals(text)) {
+				// Written next to it first, so a crash halfway never leaves half a config.
+				Files.createDirectories(file.getParent());
+				Path tmp = file.resolveSibling(file.getFileName() + ".tmp");
+				Files.writeString(tmp, text, StandardCharsets.UTF_8);
+				Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING);
+			}
+		} catch (IOException e) {
+			// Can't be written (read-only?): the settings that were read still count.
+			Logger.getLogger("WardenWorks Anti-ESP").warning("[Anti-ESP] Couldn't write " + file + ": " + e);
+		}
 		return c;
 	}
 
@@ -97,6 +111,10 @@ public final class Config {
 		if (hiddenBlocks == null) hiddenBlocks = new ArrayList<>(DEFAULT_BLOCKS);
 		if (disabledWorlds == null) disabledWorlds = new ArrayList<>();
 		if (caveWorlds == null) caveWorlds = new ArrayList<>(List.of("minecraft:overworld"));
+		// A comma too many in a list reads as an empty entry.
+		hiddenBlocks.removeIf(Objects::isNull);
+		disabledWorlds.removeIf(Objects::isNull);
+		caveWorlds.removeIf(Objects::isNull);
 		caveOpenDepth = (int) clamp(caveOpenDepth, 2, 12);
 		caveEntranceDistance = (int) clamp(caveEntranceDistance, 0, 48);
 		caveRevealDistance = (int) clamp(caveRevealDistance, 0, 8);

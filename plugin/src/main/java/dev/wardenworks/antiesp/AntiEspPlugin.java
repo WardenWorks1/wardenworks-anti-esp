@@ -25,6 +25,7 @@ import org.bukkit.event.entity.EntityDamageByEntityEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.event.world.WorldUnloadEvent;
 import org.bukkit.plugin.java.JavaPlugin;
 
 /** Bukkit entry point: sets up PacketEvents (bundled), the block table, the listeners and the tick. */
@@ -79,6 +80,11 @@ public final class AntiEspPlugin extends JavaPlugin implements Listener {
 	@EventHandler(priority = EventPriority.MONITOR)
 	public void onQuit(PlayerQuitEvent e) {
 		AntiEsp.quit(e.getPlayer());
+	}
+
+	@EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+	public void onWorldUnload(WorldUnloadEvent e) {
+		AntiEsp.worldUnloaded(e.getWorld());
 	}
 
 	@EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)

@@ -21,8 +21,8 @@ public final class AntiEspCommand implements TabExecutor {
 		switch (sub) {
 			case "status" -> send(sender, "status", AntiEsp.stats());
 			case "reload" -> {
-				AntiEsp.reload();
-				sender.sendMessage(HEADER + "config reloaded.");
+				if (AntiEsp.reload()) sender.sendMessage(HEADER + "config reloaded.");
+				else sender.sendMessage(ChatColor.RED + "Couldn't read the config, so nothing changed. The console says what's wrong with it.");
 			}
 			case "on", "off" -> turn(sender, sub.equals("on"));
 			case "debug" -> {

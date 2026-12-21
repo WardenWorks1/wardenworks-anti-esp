@@ -77,7 +77,7 @@ public final class Teammates {
 
 	/** They hurt each other (from a damage event, where there is one): not teammates, and not for a while. */
 	public static void hurtEachOther(ServerPlayer a, ServerPlayer b) {
-		if (a == b) return;
+		if (a == b || AntiEsp.config.teammateDistance <= 0 || AntiEsp.config.teammateMinutes <= 0) return;
 		Bond bond = BONDS.computeIfAbsent(Key.of(a.getUUID(), b.getUUID()), x -> new Bond());
 		bond.ticks = 0;
 		bond.mates = false;
@@ -89,7 +89,7 @@ public final class Teammates {
 	static boolean close(ServerPlayer viewer, Entity target) {
 		if (!(target instanceof ServerPlayer t) || t == viewer || BONDS.isEmpty()) return false;
 		double d = AntiEsp.config.teammateDistance;
-		if (d <= 0 || viewer.level() != t.level() || viewer.distanceToSqr(t) > d * d) return false;
+		if (d <= 0 || AntiEsp.config.teammateMinutes <= 0 || viewer.level() != t.level() || viewer.distanceToSqr(t) > d * d) return false;
 		Bond b = BONDS.get(Key.of(viewer.getUUID(), t.getUUID()));
 		return b != null && b.mates;
 	}

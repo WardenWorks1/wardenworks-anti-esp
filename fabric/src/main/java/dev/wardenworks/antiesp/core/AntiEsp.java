@@ -84,20 +84,57 @@ public final class AntiEsp {
 
 	// ---------------------------------------------------------------- setup
 
-	public static void reload() {
+	/** Reads the config. False when it couldn't be read: the settings in use stay (defaults when the server is starting). */
+	public static boolean reload() {
+		Config old = config;
+		boolean ok = true;
 		try {
 			config = Config.load(CONFIG_FILE);
 		} catch (Exception e) {
-			LOG.error("[Anti-ESP] Couldn't read {}, using defaults: {}", CONFIG_FILE, e.toString());
-			config = new Config();
+			ok = false;
+			if (server != null) {
+				LOG.error("[Anti-ESP] Couldn't read {}, keeping the settings from before: {}", CONFIG_FILE, e.toString());
+			} else {
+				LOG.error("[Anti-ESP] Couldn't read {}, using defaults until it's fixed: {}", CONFIG_FILE, e.toString());
+				config = new Config();
+				config.stats = false; // they may have turned it off, we can't tell
+			}
 		}
-		Rules.load(config, LOG);
+		if (server != null && ok) {
+			Rules.load(config, LOG); // (when starting: in start(), once every mod's blocks are there)
+			if (!old.hiding().equals(config.hiding())) hidingChanged(old.enabled);
+		}
+		return ok;
+	}
+
+	/** What gets hidden changed while players are on: what they have is brought in line, like when spectator ends. */
+	private static void hidingChanged(boolean wasOn) {
+		boolean kept = wasOn || windingDown; // was what they have hidden kept track of until now?
+		windingDown = !config.enabled && kept;
 		Caves.clear();
+		for (ServerPlayer p : server.getPlayerList().getPlayers()) {
+			ViewerState v = view(p);
+			if (kept) v.redoHiding();
+			else v.reset();
+			v.bypassCheckAt = Long.MIN_VALUE;
+			v.wasExempt = true; // the next tick hides everything again
+		}
+	}
+
+	/** Turned off in the config with things still hidden: true until players have been sent all of it. */
+	private static boolean windingDown;
+
+	private static void windDown(List<ServerPlayer> players) {
+		for (ServerPlayer p : players) if (view(p).hidesAnything()) return;
+		windingDown = false;
+		for (ServerPlayer p : players) view(p).reset();
 	}
 
 	public static void start(MinecraftServer s) {
 		server = s;
 		paused = false;
+		windingDown = false;
+		Rules.load(config, LOG);
 		OCCLUDERS.clear();
 		Changes.clear();
 		Caves.clear();
@@ -106,13 +143,27 @@ public final class AntiEsp {
 	public static void stop() {
 		Teammates.clear();
 		server = null;
+		windingDown = false;
 		OCCLUDERS.clear();
 		Changes.clear();
 		Caves.clear();
 	}
 
+	/** A world is gone (some mods add and remove worlds while the server runs): let go of it. */
+	public static void forgetWorld(ServerLevel level) {
+		OCCLUDERS.remove(level);
+		Changes.forget(level);
+		Caves.forget(level);
+	}
+
+	/** A chunk loaded or unloaded: what was read there this tick is old. */
+	public static void chunkChanged(ServerLevel level, ChunkPos pos) {
+		WorldOccluder occ = OCCLUDERS.get(level);
+		if (occ != null) occ.forget(pos.x, pos.z);
+	}
+
 	public static boolean active() {
-		return config.enabled && server != null;
+		return (config.enabled || windingDown) && server != null;
 	}
 
 	public static @Nullable MinecraftServer server() {
@@ -145,6 +196,8 @@ public final class AntiEsp {
 	public static void forgetChunk(ServerPlayer p, ChunkPos pos) {
 		ViewerState v = view(p);
 		v.clearChunk(pos.toLong());
+		v.redo.remove(pos.toLong());
+		v.caves.kept.remove(pos.toLong());
 		v.caves.covered.remove(pos.toLong());
 		v.caves.pending.remove(pos.toLong());
 		v.caves.pendingCount.remove(pos.toLong());
@@ -160,7 +213,7 @@ public final class AntiEsp {
 	public static boolean paused;
 
 	public static boolean exempt(ServerPlayer viewer, ViewerState v) {
-		if (paused) return true;
+		if (paused || !config.enabled) return true;
 		if (viewer.isSpectator()) return true;
 		if (!config.disabledWorlds.isEmpty()
 				&& config.disabledWorlds.contains(viewer.level().dimension().identifier().toString())) {
@@ -196,6 +249,15 @@ public final class AntiEsp {
 		return false;
 	}
 
+	/** alwaysShow() for the target or anyone riding with it: they're shown together, and a rider without its mount is stuck. */
+	private static boolean alwaysShowGroup(ServerPlayer viewer, Entity target) {
+		if (alwaysShow(viewer, target)) return true;
+		Entity root = target.getRootVehicle();
+		if (root == target && !target.isVehicle()) return false;
+		for (Entity m : root.getSelfAndPassengers().toList()) if (m != target && alwaysShow(viewer, m)) return true;
+		return false;
+	}
+
 	static LineOfSight.Origins origins(ServerPlayer viewer, ViewerState v, WorldOccluder occ) {
 		LineOfSight.Origins o = v.origins;
 		if (o.tick == tick) return o;
@@ -222,13 +284,13 @@ public final class AntiEsp {
 
 	/** Can the player see this entity right now (or is it one they always see)? */
 	static boolean seen(ServerPlayer viewer, ViewerState v, Entity target, WorldOccluder occ) {
-		if (alwaysShow(viewer, target)) return true;
-		return entityLos(origins(viewer, v, occ), occ, entityBox(target));
+		if (alwaysShowGroup(viewer, target)) return true;
+		return entityLos(origins(viewer, v, occ), occ, entityBox(target), target);
 	}
 
 	/** Same as seen(), but reuses the last answer when neither side moved and no blocks changed in between. */
 	private static boolean seenCached(ServerPlayer viewer, ViewerState v, ViewerState.Pair p, Entity target, WorldOccluder occ) {
-		if (alwaysShow(viewer, target)) return true;
+		if (alwaysShowGroup(viewer, target)) return true;
 		LineOfSight.Origins o = origins(viewer, v, occ);
 		AABB box = entityBox(target);
 		long sig = o.signature() * 31 + boxHash(box);
@@ -237,7 +299,7 @@ public final class AntiEsp {
 			skips++;
 			return p.lastResult;
 		}
-		boolean r = entityLos(o, occ, box);
+		boolean r = entityLos(o, occ, box, target);
 		p.sig = sig;
 		p.checkedAt = tick;
 		p.lastResult = r;
@@ -265,12 +327,36 @@ public final class AntiEsp {
 		return box.inflate(config.entityPadding).expandTowards(mx * 2, my * 2, mz * 2);
 	}
 
-	private static boolean entityLos(LineOfSight.Origins o, WorldOccluder occ, AABB box) {
+	private static boolean entityLos(LineOfSight.Origins o, WorldOccluder occ, AABB box, Entity target) {
 		checks++;
 		double d = LineOfSight.distanceToBox(o.eyeX(), o.eyeY(), o.eyeZ(), box.minX, box.minY, box.minZ, box.maxX, box.maxY, box.maxZ);
 		if (d <= config.alwaysVisibleDistance) return true;
+		Entity root = target.getRootVehicle();
+		if (root != target || target.isVehicle()) {
+			// Riding together: the same look for each of them, or they'd keep showing and hiding each other.
+			boolean player = false;
+			for (Entity m : root.getSelfAndPassengers().toList()) {
+				if (!(m instanceof net.minecraft.world.entity.player.Player pl)) continue;
+				player = true;
+				if (playerLos(o, occ, box, pl, d)) return true;
+			}
+			if (player) return false;
+		} else if (target instanceof net.minecraft.world.entity.player.Player pl) {
+			return playerLos(o, occ, box, pl, d);
+		}
 		int detail = d <= 16 ? 2 : d <= 48 ? 1 : 0;
 		return LineOfSight.canSeeEntityBox(o, occ, box.minX, box.minY, box.minZ, box.maxX, box.maxY, box.maxZ, detail, d <= 32);
+	}
+
+	/**
+	 * Players: a finer look, so one only partly in sight stays shown, and their name tag counts too
+	 * (vanilla draws it 0.5 above the head, a bit higher with a score under it, out to 64 blocks, 32 sneaking).
+	 */
+	private static boolean playerLos(LineOfSight.Origins o, WorldOccluder occ, AABB box, net.minecraft.world.entity.player.Player pl, double d) {
+		double top = pl.getBoundingBox().maxY;
+		boolean tag = !pl.isInvisible() && d < (pl.isDiscrete() ? 32 : 64);
+		return LineOfSight.canSeePlayerBox(o, occ, box.minX, box.minY, box.minZ, box.maxX, box.maxY, box.maxZ,
+				top + 0.5, tag ? top + 0.8 : top + 0.5, d <= 32);
 	}
 
 	/** Hidden things close by are checked every tick, far ones less often. Visible ones only need checking for the hide delay. */
@@ -294,13 +380,17 @@ public final class AntiEsp {
 		MinecraftServer s = server;
 		if (s == null || !s.isSameThread()) return true;
 		try {
-			if (!Rules.hideableEntity(target, config)) return true;
+			if (!Rules.hideableEntity(target, config)) return riderShown(target, viewer);
 			ViewerState v = view(viewer);
 			if (exempt(viewer, v)) return true;
 			v.checkJump(viewer.getX(), viewer.getY(), viewer.getZ());
 			ViewerState.Pair p = v.pairs.get(target.getId());
+			if (p != null && p.of != target) {
+				v.removePair(p); // a player who respawned: same id, but somewhere else now
+				p = null;
+			}
 			if (p == null) {
-				p = v.newPair(target.getId());
+				p = v.newPair(target);
 				boolean seen = seen(viewer, v, target, occluder(viewer.level()));
 				p.lastSeen = seen ? tick : Long.MIN_VALUE / 4;
 				v.setVisible(p, seen);
@@ -314,6 +404,33 @@ public final class AntiEsp {
 		} catch (Throwable t) {
 			problem(t);
 			return true;
+		}
+	}
+
+	/**
+	 * Something we don't check on its own (a name tag made of a text display, say) riding something we hide goes with
+	 * it. Left alone, the client drops it off when its mount goes and it floats where that was hidden, giving it away.
+	 */
+	private static boolean riderShown(Entity target, ServerPlayer viewer) {
+		if (!target.isPassenger()) return true;
+		Entity root = target.getRootVehicle();
+		if (root == viewer || !Rules.hideableEntity(root, config)) return true;
+		ViewerState v = view(viewer);
+		if (exempt(viewer, v)) return true;
+		ViewerState.Pair p = v.pairs.get(root.getId());
+		// Vanilla can ask about the rider before its mount: the mount is looked at now then.
+		boolean shown = p == null || p.of != root ? allowBroadcast(root, viewer) : p.visible;
+		if (!shown) v.hiddenRiders.add(target.getId());
+		return shown;
+	}
+
+	/** Riders hidden with their mount that got off (or whose mount died): vanilla only asks again when someone moves. */
+	private static void checkHiddenRiders(ServerPlayer viewer, ViewerState v, ChunkMapAccessor cma) {
+		for (int id : v.hiddenRiders.toIntArray()) {
+			TrackedEntityAccessor t = (TrackedEntityAccessor) cma.wardenworks$entityMap().get(id);
+			if (t != null && t.wardenworks$entity().isPassenger()) continue;
+			v.hiddenRiders.remove(id);
+			if (t != null) t.wardenworks$updatePlayer(viewer);
 		}
 	}
 
@@ -382,6 +499,7 @@ public final class AntiEsp {
 				}
 			}
 		}
+		if (windingDown) windDown(players);
 		if (outOfTime) budgetHits++;
 		long took = System.nanoTime() - start;
 		lastTickNanos = took;
@@ -441,7 +559,7 @@ public final class AntiEsp {
 			LevelChunk c = level.getChunkSource().getChunkNow(x, z);
 			if (c == null) continue;
 			// Only chunks with something to hide are sent again: the rest the player already has right.
-			if (resendChunk(viewer, c, true)) {
+			if (resendChunk(viewer, c, !v.redo.contains(key))) {
 				rehideSent++;
 				max--;
 			} else {
@@ -497,6 +615,7 @@ public final class AntiEsp {
 		}
 
 		// Entities.
+		if (!v.hiddenRiders.isEmpty()) checkHiddenRiders(viewer, v, cma);
 		while (!v.pairQueue.isEmpty()) {
 			ViewerState.Pair p = v.pairQueue.peek();
 			if (p.dead) {
@@ -513,7 +632,7 @@ public final class AntiEsp {
 			}
 			TrackedEntityAccessor tracked = (TrackedEntityAccessor) te;
 			Entity e = tracked.wardenworks$entity();
-			if (e.isRemoved() || e.level() != level) {
+			if (e != p.of || e.isRemoved() || e.level() != level) {
 				v.removePair(p);
 				continue;
 			}
@@ -530,7 +649,9 @@ public final class AntiEsp {
 			if (before != p.visible) {
 				flips++;
 				tracked.wardenworks$updatePlayer(viewer);
-				syncGroup(viewer, v, e, p, cma);
+				syncGroup(viewer, v, e, p, cma, false);
+			} else if (!p.visible && !e.getPassengers().isEmpty()) {
+				syncGroup(viewer, v, e, p, cma, true); // got a rider while hidden
 			}
 			long next = entityInterval(viewer.distanceToSqr(e), p.visible);
 			// Out of sight but still shown: come back exactly when the hide delay runs out.
@@ -564,14 +685,20 @@ public final class AntiEsp {
 		return false;
 	}
 
-	/** Riders and their mount are shown or hidden together. */
-	private static void syncGroup(ServerPlayer viewer, ViewerState v, Entity e, ViewerState.Pair p, ChunkMapAccessor cma) {
+	/** Riders and their mount are shown or hidden together (ridersOnly: just the ones not checked on their own). */
+	private static void syncGroup(ServerPlayer viewer, ViewerState v, Entity e, ViewerState.Pair p, ChunkMapAccessor cma, boolean ridersOnly) {
 		Entity root = e.getRootVehicle();
 		if (root == e && root.getPassengers().isEmpty()) return;
 		for (Entity m : root.getSelfAndPassengers().toList()) {
 			if (m == e) continue;
 			ViewerState.Pair mp = v.pairs.get(m.getId());
-			if (mp == null || mp.visible == p.visible) continue;
+			if (mp == null && m != root && !Rules.hideableEntity(m, config)) {
+				// not checked on its own: vanilla asks again and riderShown follows the mount (after it, so it gets on again)
+				Object te = cma.wardenworks$entityMap().get(m.getId());
+				if (te != null) ((TrackedEntityAccessor) te).wardenworks$updatePlayer(viewer);
+				continue;
+			}
+			if (ridersOnly || mp == null || mp.visible == p.visible) continue;
 			mp.lastSeen = p.lastSeen;
 			v.setVisible(mp, p.visible);
 			Object te = cma.wardenworks$entityMap().get(m.getId());

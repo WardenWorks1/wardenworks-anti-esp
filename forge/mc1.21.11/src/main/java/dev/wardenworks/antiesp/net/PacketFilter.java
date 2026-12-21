@@ -141,7 +141,14 @@ public final class PacketFilter {
 		}
 		if (packet instanceof ClientboundBlockDestructionPacket p) {
 			ViewerState v = AntiEsp.view(viewer);
-			return v.isEntityHidden(p.getId()) || hiddenBlock(viewer, p.getPos()) ? null : packet;
+			if (!v.isEntityHidden(p.getId()) && !hiddenBlock(viewer, p.getPos())) {
+				if (p.getProgress() >= 0 && p.getProgress() < 10) v.cracks.add(p.getId());
+				else v.cracks.remove(p.getId());
+				return packet;
+			}
+			// Went out of sight while digging: the cracks they were sent are taken off (the client goes by the id, not the
+			// spot, when it removes them), or they'd stay for 20 seconds.
+			return v.cracks.remove(p.getId()) ? new ClientboundBlockDestructionPacket(p.getId(), BlockPos.ZERO, -1) : null;
 		}
 		if (packet instanceof ClientboundForgetLevelChunkPacket p) {
 			AntiEsp.forgetChunk(viewer, p.pos());

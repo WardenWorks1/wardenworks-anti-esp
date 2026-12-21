@@ -65,7 +65,11 @@ final class Spy {
 
 	/** Like a normal client: 10 chunk view distance (the default client info says 2). */
 	static final ClientInformation CLIENT = new ClientInformation("en_us", 10, net.minecraft.world.entity.player.ChatVisiblity.FULL, true, 0,
+			//#if MC >= 1.21.2
 			net.minecraft.world.entity.player.Player.DEFAULT_MAIN_HAND, false, false, net.minecraft.server.level.ParticleStatus.ALL);
+			//#else
+			net.minecraft.world.entity.player.Player.DEFAULT_MAIN_HAND, false, false);
+			//#endif
 
 	/** Why each entity was first sent (tick + Anti-ESP's view at that moment). */
 	final Map<Integer, String> addTrace = new HashMap<>();
@@ -97,6 +101,8 @@ final class Spy {
 	Runnable walker;
 	/** Every eye position the player had, in order (repeats left out): "could they have seen it" checks use these. */
 	final List<net.minecraft.world.phys.Vec3> eyes = new ArrayList<>();
+	/** The blocks their eyes were in while they touched lava: everything within 6 blocks is sent for real then. */
+	final java.util.Set<net.minecraft.core.BlockPos> lavaEyes = new java.util.LinkedHashSet<>();
 	/** When each chunk was last received (server tick). */
 	final it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap chunkTick = new it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap();
 
@@ -113,6 +119,7 @@ final class Spy {
 		if (player == null || player.isRemoved()) return;
 		net.minecraft.world.phys.Vec3 e = player.getEyePosition();
 		if (eyes.isEmpty() || eyes.get(eyes.size() - 1).distanceToSqr(e) > 1e-6) eyes.add(e);
+		if (dev.wardenworks.antiesp.core.Caves.inLava(player)) lavaEyes.add(net.minecraft.core.BlockPos.containing(e));
 	}
 
 	private final List<Runnable> pendingAcks = new ArrayList<>();
@@ -130,8 +137,20 @@ final class Spy {
 		//#endif
 	}
 
+	private static UUID profileId(String name) {
+		return UUID.nameUUIDFromBytes(("spy:" + name).getBytes());
+	}
+
 	void join(ServerLevel level, double x, double y, double z, float yaw, float pitch) {
-		GameProfile profile = new GameProfile(UUID.nameUUIDFromBytes(("spy:" + name).getBytes()), name);
+		GameProfile profile = new GameProfile(profileId(name), name);
+		// The test world keeps players, and one that joins dead, hurt or in armor from an earlier run breaks the checks.
+		try {
+			java.nio.file.Path saved = server.getWorldPath(net.minecraft.world.level.storage.LevelResource.PLAYER_DATA_DIR);
+			java.nio.file.Files.deleteIfExists(saved.resolve(profileId(name) + ".dat"));
+			java.nio.file.Files.deleteIfExists(saved.resolve(profileId(name) + ".dat_old"));
+		} catch (java.io.IOException e) {
+			throw new java.io.UncheckedIOException(e);
+		}
 		player = new ServerPlayer(server, level, profile, CLIENT);
 		Spy.snap(player, x, y, z, yaw, pitch);
 		server.getPlayerList().placeNewPlayer(conn, player, new CommonListenerCookie(profile, 0, CLIENT, false));
@@ -151,7 +170,11 @@ final class Spy {
 
 	/** Dies, then presses "Respawn" like a client does (the server makes a new player object). */
 	void die() {
+		//#if MC >= 1.21.2
 		player.kill(Compat.level(player));
+		//#else
+		player.kill();
+		//#endif
 	}
 
 	void respawn() {
@@ -293,7 +316,11 @@ final class Spy {
 		if (packet instanceof ClientboundChunkBatchFinishedPacket) {
 			pendingAcks.add(() -> player.connection.chunkSender.onChunkBatchReceivedByClient(64.0F));
 		} else if (packet instanceof ClientboundPlayerPositionPacket p) {
+			//#if MC >= 1.21.2
 			int id = p.id();
+			//#else
+			int id = p.getId();
+			//#endif
 			pendingAcks.add(() -> player.connection.handleAcceptTeleportPacket(new ServerboundAcceptTeleportationPacket(id)));
 		}
 	}
