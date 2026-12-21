@@ -982,10 +982,10 @@ public final class AntiEsp {
 	private static void hidePlayer(Viewer v, Player p, Plugin pl, Entity e) {
 		User u = v.user;
 		if (u != null) {
-			v.ownRemove.add(e.getEntityId());
 			ownPackets++;
 			v.ownPackets++;
-			u.sendPacket(new WrapperPlayServerDestroyEntities(e.getEntityId()));
+			// Twice, so PacketHandler can tell it from the server's (and takes one off).
+			u.sendPacket(new WrapperPlayServerDestroyEntities(e.getEntityId(), e.getEntityId()));
 		}
 		cracksOff(v, p, e.getEntityId());
 		hideRiders(v, p, pl, e, e.getUniqueId());
@@ -1232,7 +1232,8 @@ public final class AntiEsp {
 		v.waiting.clear();
 		for (Viewer.Waiting w : list) {
 			Viewer.Request r = w.request();
-			if (v.held.get(r.id()) != r.held()) continue; // taken back since
+			boolean undecided = v.pairs.get(r.id()) == null && Byte.valueOf(Viewer.HIDDEN).equals(v.net.get(r.id()));
+			if (v.held.get(r.id()) != r.held() && !undecided) continue; // taken back since
 			Entity e = find(r.uuid());
 			if (e != null && e.getWorld() == p.getWorld() && !ex && tick - w.since() < MAX_WAIT && !knownUpTo(p, e, occ)) {
 				v.waiting.add(w);
@@ -1323,12 +1324,14 @@ public final class AntiEsp {
 			v.pairQueue.poll();
 			Entity e = pair.entity;
 			if (e == null || !e.isValid() || e.getWorld() != p.getWorld()) {
-				dropPair(v, p, pair);
+				// Players stay blocked until the server takes them off: it still sends the ones who just died, say.
+				if (e instanceof Player t && t.isOnline()) v.schedule(pair, tick + 1);
+				else dropPair(v, p, pair);
 				continue;
 			}
 			Location el = e.getLocation();
 			double dx = here.getX() - el.getX(), dz = here.getZ() - el.getZ();
-			if (dx * dx + dz * dz > (double) viewBlocks * viewBlocks) {
+			if (!(e instanceof Player) && dx * dx + dz * dz > (double) viewBlocks * viewBlocks) {
 				dropPair(v, p, pair); // out of range: the server isn't sending it anyway
 				continue;
 			}

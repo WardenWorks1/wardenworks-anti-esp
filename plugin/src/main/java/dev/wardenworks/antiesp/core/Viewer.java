@@ -80,8 +80,6 @@ public final class Viewer {
 	/** Entities being sent again on purpose (hide + show): the "remove" that comes with it is dropped. Value: until when. */
 	final ConcurrentHashMap<Integer, Long> retrack = new ConcurrentHashMap<>();
 	final ConcurrentHashMap<UUID, Long> retrackInfo = new ConcurrentHashMap<>();
-	/** Players we're taking off this client ourselves: the "remove" on its way is ours, not the server's. */
-	final Set<Integer> ownRemove = ConcurrentHashMap.newKeySet();
 	/** Experience orbs this client knows of (they sound different when picked up). */
 	final Set<Integer> orbs = ConcurrentHashMap.newKeySet();
 	volatile boolean exemptNow;

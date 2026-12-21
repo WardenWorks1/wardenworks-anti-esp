@@ -146,7 +146,7 @@ public final class PacketFilter {
 		if (packet instanceof ClientboundTakeItemEntityPacket p) return pickup(viewer, p);
 		if (packet instanceof ClientboundSoundEntityPacket p) return entitySound(viewer, p);
 		if (packet instanceof ClientboundLevelParticlesPacket p) {
-			return Caves.covered(viewer, BlockPos.containing(p.getX(), p.getY(), p.getZ())) ? null : packet;
+			return Caves.covered(viewer, BlockPos.containing(p.getX(), p.getY(), p.getZ())) || atHiddenPlayer(viewer, p.getX(), p.getY(), p.getZ()) ? null : packet;
 		}
 		if (packet instanceof ClientboundBlockDestructionPacket p) {
 			ViewerState v = AntiEsp.view(viewer);
@@ -275,6 +275,14 @@ public final class PacketFilter {
 		net.minecraft.world.level.block.SoundType s = state.getSoundType();
 		return soundAt(BuiltInRegistries.SOUND_EVENT.wrapAsHolder(s.getBreakSound()), SoundSource.BLOCKS, p.getPos().getX() + 0.5, p.getPos().getY() + 0.5,
 				p.getPos().getZ() + 0.5, (s.getVolume() + 1) / 2, s.getPitch() * 0.8F, viewer.getRandom().nextLong());
+	}
+
+	/** Particles of someone landing, a sweep hit, hearts: they're sent at the exact spot, also when that player is hidden. */
+	private static boolean atHiddenPlayer(ServerPlayer viewer, double x, double y, double z) {
+		ViewerState v = AntiEsp.view(viewer);
+		if (v.hiddenEntityCount() == 0) return false;
+		AABB box = new AABB(x - 1.5, y - 2.5, z - 1.5, x + 1.5, y + 1.5, z + 1.5);
+		return !viewer.level().getEntities((Entity) null, box, e -> e instanceof Player && v.isEntityHidden(e.getId())).isEmpty();
 	}
 
 	private static boolean nearHiddenBlock(ViewerState v, double x, double y, double z) {

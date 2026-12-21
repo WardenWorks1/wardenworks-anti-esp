@@ -90,7 +90,6 @@ public final class PacketHandler extends PacketListenerAbstract {
 				v.blocked.clear();
 				v.playerIds.clear();
 				v.retrack.clear();
-				v.ownRemove.clear();
 				v.orbs.clear();
 				v.shownUuids.clear();
 				v.held.clear();
@@ -180,6 +179,7 @@ public final class PacketHandler extends PacketListenerAbstract {
 		else if (bt == EntityType.EXPERIENCE_ORB) v.orbs.add(eid);
 		if (eid == v.selfId || !Rules.hideableType(bt)) return;
 		UUID uuid = w.getUUID().orElse(null);
+		v.user = event.getUser();
 		if (v.exemptNow || !AntiEsp.config.enabled || AntiEsp.paused) {
 			setState(v, eid, Viewer.VISIBLE);
 			v.queue.add(new Viewer.Request(eid, uuid, true, null));
@@ -194,7 +194,6 @@ public final class PacketHandler extends PacketListenerAbstract {
 		ByteBufHelper.readerIndex(event.getByteBuf(), start); // reading it above moved this
 		held.add(event.getFullBufferClone());
 		event.setCancelled(true);
-		v.user = event.getUser();
 		setState(v, eid, Viewer.PENDING);
 		v.held.put(eid, held);
 		v.queue.add(new Viewer.Request(eid, uuid, false, held));
@@ -210,6 +209,12 @@ public final class PacketHandler extends PacketListenerAbstract {
 	private static void destroy(PacketSendEvent event, Viewer v) {
 		WrapperPlayServerDestroyEntities w = new WrapperPlayServerDestroyEntities(event);
 		int[] ids = w.getEntityIds();
+		if (ids.length == 2 && ids[0] == ids[1]) {
+			// The same one twice: our own hide (AntiEsp.hidePlayer), the server never does that. The tick still follows it.
+			w.setEntityIds(new int[] {ids[0]});
+			event.markForReEncode(true);
+			return;
+		}
 		long now = System.currentTimeMillis();
 		int[] keep = new int[ids.length], gone = new int[ids.length];
 		int k = 0, g = 0;
@@ -221,7 +226,6 @@ public final class PacketHandler extends PacketListenerAbstract {
 			}
 			Byte state = v.net.get(eid);
 			keep[k++] = eid;
-			if (v.ownRemove.remove(eid)) continue; // our own hide: the tick still follows it
 			// Everything but players is hidden through Bukkit, which sends this. For a player it's the server's.
 			if (state != null && state == Viewer.HIDDEN && !v.playerIds.contains(eid)) continue;
 			v.net.remove(eid);
