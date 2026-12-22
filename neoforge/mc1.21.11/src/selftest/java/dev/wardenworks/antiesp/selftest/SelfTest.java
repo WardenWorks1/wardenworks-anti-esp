@@ -236,6 +236,7 @@ public final class SelfTest {
 				for (String part : only.split(",")) {
 					switch (part.trim()) {
 						case "caves" -> caves();
+						case "lavaFall" -> lavaFall();
 						case "deepCaves" -> deepCaves();
 						case "fuzzEntities" -> fuzzEntities();
 						case "fuzzBlocks" -> fuzzBlocks();
@@ -520,6 +521,7 @@ public final class SelfTest {
 			lava();
 			ahead();
 			lavaLake();
+			lavaFall();
 			teammates();
 			groups();
 			leaks();
@@ -2042,6 +2044,102 @@ public final class SelfTest {
 					s.leave();
 					spies.remove(s);
 				}
+			});
+		}
+
+		/**
+		 * Falling into lava: what's under the surface has to be real on the client before they're there, or they land on
+		 * blocks that don't exist. With lag that's a lot earlier than when the server has them in the lava: the client is
+		 * ahead of what the server knows, and what it sends takes a while. So this counts how much lag it can take.
+		 */
+		void lavaFall() {
+			BlockPos base = at(400, 0, 800);
+			then(() -> {
+				for (int cx = (base.getX() - 16) >> 4; cx <= (base.getX() + 64) >> 4; cx++) {
+					for (int cz = (base.getZ() - 16) >> 4; cz <= (base.getZ() + 48) >> 4; cz++) level.getChunk(cx, cz);
+				}
+				quickFill(base, base.offset(47, 75, 29), Blocks.STONE.defaultBlockState());
+				quickFill(base.offset(6, 4, 6), base.offset(41, 17, 23), Blocks.LAVA.defaultBlockState());
+				quickFill(base.offset(6, 18, 6), base.offset(41, 70, 23), Blocks.AIR.defaultBlockState());
+				level.setBlock(base.offset(14, 14, 14), Blocks.DIAMOND_ORE.defaultBlockState(), Block.UPDATE_CLIENTS);
+			});
+			sleep(5);
+			fall(base, "a 50 block fall", new Vec3(12.5, 68, 14.5), Vec3.ZERO, false, 10);
+			fall(base, "a 5 block fall", new Vec3(24.5, 23, 14.5), Vec3.ZERO, false, 6);
+			fall(base, "hopping in", new Vec3(24.5, 19.25, 9.5), new Vec3(0.2, 0, 0), false, 6);
+			fall(base, "an elytra dive", new Vec3(8.5, 50, 18.5), new Vec3(1.1, -1.3, 0), true, 10);
+		}
+
+		void fall(BlockPos base, String how, Vec3 from, Vec3 speed, boolean glide, int ticksOfLag) {
+			Spy[] sp = new Spy[1];
+			List<Vec3> path = new ArrayList<>();
+			java.util.Map<BlockPos, Integer> reached = new java.util.LinkedHashMap<>(), real = new java.util.HashMap<>();
+			int[] lands = {-1}, leaks = new int[1], glided = new int[1];
+			then(() -> {
+				Vec3 p = Vec3.atLowerCornerOf(base).add(from), v = speed;
+				for (int t = 0, in = 0; t < 120 && in < 14; t++) {
+					path.add(p);
+					// The way the game does it: move, then slow down (a lot in lava).
+					Vec3 n = p.add(v);
+					boolean lava = level.getBlockState(BlockPos.containing(n)).is(Blocks.LAVA) || level.getBlockState(BlockPos.containing(p)).is(Blocks.LAVA);
+					for (double k = 0; k <= 1; k += 0.05) {
+						Vec3 q = p.add(v.scale(k));
+						for (int c = 0; c < 4; c++) {
+							BlockPos b = BlockPos.containing(q.x + (c & 1) * 0.6 - 0.3, q.y, q.z + (c >> 1) * 0.6 - 0.3);
+							if (level.getBlockState(b).is(Blocks.LAVA)) reached.putIfAbsent(b, t + 1);
+						}
+					}
+					if (lava && lands[0] < 0) lands[0] = t + 1;
+					if (lava) in++;
+					v = lava ? new Vec3(v.x * 0.5, v.y * 0.5 - 0.02, v.z * 0.5) : glide ? v : new Vec3(v.x * 0.91, (v.y - 0.08) * 0.98, v.z * 0.91);
+					p = n;
+				}
+				sp[0] = spy("Faller", BlockPos.containing(path.get(0)), 0);
+				sp[0].player.getAbilities().invulnerable = true;
+				sp[0].player.onUpdateAbilities();
+				sp[0].player.setNoGravity(true); // it only goes where the path says
+				sp[0].moveTo(path.get(0).x, path.get(0).y, path.get(0).z, 0, 60);
+			});
+			steps.add(age -> age > 100 || sp[0].clientBlock(BlockPos.containing(path.get(0))) != null);
+			sleep(50); // up there for a while: the surface is real by then
+			steps.add(age -> {
+				for (BlockPos b : reached.keySet()) if (!real.containsKey(b) && sp[0].clientBlock(b) != null && sp[0].clientBlock(b).is(Blocks.LAVA)) real.put(b, age);
+				if (age == lands[0] - 1) {
+					// Not in it yet: only lava right where they come down.
+					BlockPos at = BlockPos.containing(path.get(lands[0]));
+					for (BlockPos b : BlockPos.betweenClosed(base.offset(6, 4, 6), base.offset(41, 16, 23))) {
+						BlockState have = sp[0].clientBlock(b);
+						if (have == null || level.getBlockState(b) != have) continue;
+						if (have.is(Blocks.DIAMOND_ORE) || Math.abs(b.getZ() - at.getZ()) > 5 || b.getX() < at.getX() - 5 || b.getX() > at.getX() + 9) leaks[0]++;
+					}
+				}
+				if (sp[0].player.isFallFlying()) glided[0]++;
+				if (age >= path.size()) return true;
+				if (glide && !sp[0].player.isFallFlying()) {
+					sp[0].player.setItemSlot(net.minecraft.world.entity.EquipmentSlot.CHEST, new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.ELYTRA));
+					sp[0].player.setOnGround(false);
+					sp[0].player.startFallFlying();
+				}
+				Vec3 q = path.get(age);
+				sp[0].moveTo(q.x, q.y, q.z, 0, 60);
+				return false;
+			});
+			then(() -> {
+				int worst = 999;
+				BlockPos where = null;
+				for (var e : reached.entrySet()) {
+					int margin = e.getValue() - real.getOrDefault(e.getKey(), 1000);
+					if (margin < worst) {
+						worst = margin;
+						where = e.getKey();
+					}
+				}
+				check("Into lava, " + how + ": all the lava they fall through is real in time, also with " + ticksOfLag * 50 + " ms ping", !reached.isEmpty() && worst >= ticksOfLag,
+						(worst < -500 ? "never sent" : "good for " + worst * 50 + " ms") + ", " + reached.size() + " blocks, worst one " + (where == null ? "" : where.subtract(base).toShortString()) + ", in it after " + lands[0] + " ticks");
+				if (glide) check("Into lava, " + how + ": it was really gliding (test setup)", glided[0] > lands[0] / 2, glided[0] + " ticks");
+				check("Into lava, " + how + ": ore in the lava and lava further away isn't sent before that", leaks[0] == 0, leaks[0] + " sent");
+				sp[0].leave();
+				spies.remove(sp[0]);
 			});
 		}
 

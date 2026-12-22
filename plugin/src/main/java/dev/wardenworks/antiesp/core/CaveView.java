@@ -55,6 +55,11 @@ final class CaveView {
 	boolean started;
 	int nearX, nearY, nearZ, nearR;
 	boolean nearDone;
+	/** Where they were last tick (how fast they fall), and the lava that was sent ahead of a fall (see Caves.fallAhead). */
+	double fallX, fallY, fallZ;
+	long fallTick;
+	int sinkX, sinkY, sinkZ, sinkDeep;
+	long sinkTick;
 	/** Something close by was found this tick: send it now. Otherwise reveals wait for the far look (or FLUSH_EVERY). */
 	boolean urgent;
 	int sinceFlush;

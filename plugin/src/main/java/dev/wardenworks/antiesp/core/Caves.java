@@ -575,6 +575,7 @@ public final class Caves {
 		CaveSight.get().look(eye, cv, m, e, outOfTime);
 		cv.units += sightUnits() - u0;
 		near(cv, m, e, inLava(p));
+		fallAhead(p, cv, m);
 		if (!cv.instantBroke.isEmpty()) aheadOfInstant(p, cv, m, CaveSight.get(), e, eye.look);
 		if ((cv.digPos != NONE || cv.aheadPos != NONE) && digAhead(v, p, m, CaveSight.get(), AntiEsp.now())) cv.urgent = true;
 		if (!cv.broke.isEmpty()) {
@@ -630,6 +631,103 @@ public final class Caves {
 			}
 		}
 		return false;
+	}
+
+	/** How far ahead a fall is worked out (ticks), and how far to the side of where they come down lava is sent. */
+	private static final int FALL_TICKS = 40, FALL_WIDE = 3;
+
+	/**
+	 * Under its top layer lava is fill until they're in it. Someone falling fast is through that layer before the rest
+	 * gets to them, and lands on blocks that aren't there. So the lava they're about to fall into is sent ahead, as deep
+	 * as they sink before it slows them down. Only the lava: what's in it or next to it stays hidden.
+	 */
+	private static void fallAhead(Player p, CaveView cv, CaveMap m) {
+		Location at = p.getLocation();
+		double x = at.getX(), y = at.getY(), z = at.getZ();
+		World w = p.getWorld();
+		CaveSight s = CaveSight.get();
+		long now = AntiEsp.now(), dt = now - cv.fallTick;
+		double vx = (x - cv.fallX) / dt, vy = (y - cv.fallY) / dt, vz = (z - cv.fallZ) / dt;
+		cv.fallTick = now;
+		cv.fallX = x;
+		cv.fallY = y;
+		cv.fallZ = z;
+		// Not falling, or teleported.
+		if (dt < 1 || dt > 3 || vy > -0.07 || vy < -10 || Math.abs(vx) > 10 || Math.abs(vz) > 10) return;
+		boolean glides = p.isGliding();
+		double x0 = x, z0 = z;
+		for (int t = 0; t < FALL_TICKS; t++) {
+			int steps = Math.max(1, (int) Math.ceil(Math.max(-vy, Math.max(Math.abs(vx), Math.abs(vz)))));
+			double dx = vx / steps, dy = vy / steps, dz = vz / steps;
+			for (int i = 0; i < steps; i++) {
+				int nx = Keys.floor(x + dx), ny = Keys.floor(y), nz = Keys.floor(z + dz);
+				if (!s.open(m, nx, ny, nz)) {
+					if (lava(w, nx, ny, nz)) {
+						sinkAhead(w, cv, m, nx, ny, nz, vx, vy, vz);
+						return;
+					}
+					dx = dz = vx = vz = 0; // against a wall: down along it
+				}
+				x += dx;
+				y += dy;
+				z += dz;
+				nx = Keys.floor(x);
+				ny = Keys.floor(y);
+				nz = Keys.floor(z);
+				if (ny < m.minY || Math.abs(x - x0) > 48 || Math.abs(z - z0) > 48) return;
+				if (s.open(m, nx, ny, nz)) continue;
+				if (lava(w, nx, ny, nz)) sinkAhead(w, cv, m, nx, ny, nz, vx, vy, vz);
+				return;
+			}
+			if (glides) continue;
+			vx *= 0.91;
+			vy = (vy - 0.08) * 0.98;
+			vz *= 0.91;
+		}
+	}
+
+	/** They come down in the lava at this block, this fast. Lava halves their speed every tick, so they sink twice that far. */
+	private static void sinkAhead(World w, CaveView cv, CaveMap m, int x, int y, int z, double vx, double vy, double vz) {
+		int deep = Math.min(10, 2 + (int) Math.ceil(-2 * vy));
+		long now = AntiEsp.now();
+		if (cv.sinkX == x && cv.sinkY == y && cv.sinkZ == z && deep <= cv.sinkDeep && now - cv.sinkTick < 10) return;
+		cv.sinkX = x;
+		cv.sinkY = y;
+		cv.sinkZ = z;
+		cv.sinkDeep = deep;
+		cv.sinkTick = now;
+		double ax = Math.max(-8, Math.min(8, 2 * vx)), az = Math.max(-8, Math.min(8, 2 * vz)), len = ax * ax + az * az;
+		int x0 = Keys.floor(x + Math.min(0, ax)) - FALL_WIDE, x1 = Keys.floor(x + Math.max(0, ax)) + FALL_WIDE;
+		int z0 = Keys.floor(z + Math.min(0, az)) - FALL_WIDE, z1 = Keys.floor(z + Math.max(0, az)) + FALL_WIDE;
+		int y0 = Math.max(y - deep, m.minY), y1 = Math.min(y + 1, m.maxY);
+		for (int sx = x0 >> 4; sx <= x1 >> 4; sx++) {
+			for (int sz = z0 >> 4; sz <= z1 >> 4; sz++) {
+				if (!w.isChunkLoaded(sx, sz)) continue;
+				for (int sy = y0 >> 4; sy <= y1 >> 4; sy++) {
+					long[] bits = new long[Bits.WORDS];
+					boolean any = false;
+					for (int bx = Math.max(x0, sx << 4); bx <= Math.min(x1, (sx << 4) + 15); bx++) {
+						for (int bz = Math.max(z0, sz << 4); bz <= Math.min(z1, (sz << 4) + 15); bz++) {
+							// How far this column is from the line they sink along.
+							double px = bx - x, pz = bz - z, on = len < 1e-6 ? 0 : Math.max(0, Math.min(1, (px * ax + pz * az) / len));
+							px -= on * ax;
+							pz -= on * az;
+							if (px * px + pz * pz > FALL_WIDE * FALL_WIDE + 1) continue;
+							for (int by = Math.max(y0, sy << 4); by <= Math.min(y1, (sy << 4) + 15); by++) {
+								if (!lava(w, bx, by, bz)) continue;
+								Bits.set(bits, Bits.index(bx, by, bz));
+								any = true;
+							}
+						}
+					}
+					if (any) markShown(cv, m, Keys.section(sx, sy, sz), bits);
+				}
+			}
+		}
+	}
+
+	private static boolean lava(World w, int x, int y, int z) {
+		return w.isChunkLoaded(x >> 4, z >> 4) && w.getBlockAt(x, y, z).getType() == Material.LAVA;
 	}
 
 	/** Blocks within caveRevealDistance of the eye are always real (LAVA_REVEAL while in lava). */
