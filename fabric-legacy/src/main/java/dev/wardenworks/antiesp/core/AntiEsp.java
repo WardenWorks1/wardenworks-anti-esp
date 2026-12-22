@@ -350,11 +350,7 @@ public final class AntiEsp {
 		long a = BlockPos.containing(va).asLong(), b = BlockPos.containing(vb).asLong();
 		boolean swap = viewer.getId() > p.getId();
 		long key = (long) (swap ? p : viewer).getId() << 32 | (swap ? viewer : p).getId() & 0xffffffffL;
-		if (airTick != tick) {
-			airTick = tick;
-			airSteps = 0;
-			if (tick % 200 == 0) AIR.values().removeIf(old -> tick - old.tick > 200);
-		}
+		airTurn();
 		long from = swap ? b : a, to = swap ? a : b;
 		Air r = AIR.get(key);
 		// No, but one of them moved since: asked again soon, their name tag may have to come back.
@@ -368,6 +364,31 @@ public final class AntiEsp {
 		r.to = to;
 		r.yes = yes;
 		return yes;
+	}
+
+	/** Chests etc. close by that touch the air you're in show too, not only the ones in sight. */
+	private static boolean sameAirBlock(ServerPlayer viewer, WorldOccluder occ, BlockPos pos, ViewerState.Hidden h) {
+		double max = config.sameAirDistance;
+		if (max <= 0) return false;
+		Vec3 eye = viewer.getEyePosition();
+		if (eye.distanceToSqr(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5) > max * max) return false;
+		long from = BlockPos.containing(eye).asLong();
+		// The same spot as last time: only asked again now and then (something may have been dug open).
+		if (tick - h.airAt < (h.airFrom == from ? 40 : 8)) return false;
+		airTurn();
+		if (airSteps > AIR_STEPS / 2) return false; // the rest is for players
+		h.airAt = tick;
+		h.airFrom = from;
+		boolean yes = dev.wardenworks.antiesp.los.SameAir.touches(occ, eye.x, eye.y, eye.z, pos.getX(), pos.getY(), pos.getZ(), 2000);
+		airSteps += dev.wardenworks.antiesp.los.SameAir.steps();
+		return yes;
+	}
+
+	private static void airTurn() {
+		if (airTick == tick) return;
+		airTick = tick;
+		airSteps = 0;
+		if (tick % 200 == 0) AIR.values().removeIf(old -> tick - old.tick > 200);
 	}
 
 	/**
@@ -808,7 +829,8 @@ public final class AntiEsp {
 				v.removeBlock(h.pos); // chunk gone
 				continue;
 			}
-			if (exempt || !config.hideBlocks || !Rules.hideableBlock(state) || canSeeBlockCached(viewer, v, h, occ, pos, state)) {
+			if (exempt || !config.hideBlocks || !Rules.hideableBlock(state) || canSeeBlockCached(viewer, v, h, occ, pos, state)
+					|| sameAirBlock(viewer, occ, pos, h)) {
 				reveal(viewer, v, occ, pos, state);
 				continue;
 			}

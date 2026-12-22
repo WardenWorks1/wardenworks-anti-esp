@@ -50,6 +50,14 @@ class SameAirTest {
 	}
 
 	@Test
+	void blocks() {
+		LineOfSightTest.Grid g = box(new LineOfSightTest.Grid(), 15, 65, 0, 3).set(5, 64, 5).set(15, 65, 0);
+		assertTrue(SameAir.touches(g, 0.5, 65.6, 0.5, 5, 64, 5, 2000), "out in the open");
+		assertTrue(SameAir.touches(g, 0.5, 65.6, 0.5, 18, 65, 0, 2000), "the back of the closed room");
+		assertFalse(SameAir.touches(g, 0.5, 65.6, 0.5, 15, 65, 0, 2000), "inside the closed room");
+	}
+
+	@Test
 	void insideABlockOrTooFar() {
 		LineOfSightTest.Grid g = new LineOfSightTest.Grid().set(12, 65, 0);
 		assertFalse(both(g, 12.5, 65.6, 0.5));

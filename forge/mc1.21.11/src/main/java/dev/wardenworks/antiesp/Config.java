@@ -241,7 +241,8 @@ public final class Config {
 				  "teammateMinutes": %s,
 				  "teammateDistance": %s,
 				  // Players this close (in blocks) stay in sight round corners and over walls, name tag and all, as long as
-				  // they're in the same open air as you (a closed room isn't). Not while sneaking. 0 turns it off.
+				  // they're in the same open air as you (a closed room isn't). Not while sneaking. Chests and the other
+				  // hiddenBlocks show this close too when they touch that air. 0 turns it off.
 				  "sameAirDistance": %s,
 				  // Always show glowing entities (players expect to see them through walls).
 				  "showGlowing": %s,

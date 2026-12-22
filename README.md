@@ -21,7 +21,7 @@ It's still a beta. Fabric, Forge and NeoForge on 1.21.11 passed our spy tests. T
 - where sounds come from, for things you can't see (you still hear them)
 - block breaking cracks from players you can't see
 
-Spectators see everything. Stuff within 4 blocks, players in the same open air within 30 blocks, teammates, pets and whoever you're fighting always show up, and if it isn't sure it shows the thing. It should never hide something you're meant to see.
+Spectators see everything. Stuff within 4 blocks, players and chests in the same open air within 30 blocks, teammates, pets and whoever you're fighting always show up, and if it isn't sure it shows the thing. It should never hide something you're meant to see.
 
 ## Commands
 

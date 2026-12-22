@@ -105,6 +105,8 @@ public final class Viewer {
 	final Set<UUID> hiddenUuids = new java.util.HashSet<>();
 	/** Riders another plugin showed this player, hidden for now: which plugins (see AntiEsp.takeBack). */
 	final java.util.Map<UUID, java.util.List<org.bukkit.plugin.Plugin>> taken = new java.util.HashMap<>();
+	/** Of the riders: name tags that follow a player instead of riding them, and when they were last seen doing that. */
+	final java.util.Map<UUID, Long> tags = new java.util.HashMap<>();
 	/** Riders hidden along with the entity they ride (name tag displays and the like), and that entity. Also in hiddenUuids. */
 	final java.util.HashMap<UUID, UUID> riders = new java.util.HashMap<>();
 
@@ -142,6 +144,8 @@ public final class Viewer {
 		boolean dead;
 		long sig;
 		long checkedAt = Long.MIN_VALUE / 2;
+		/** Last asked if it touches the air they're in, and from which block. */
+		long airAt = Long.MIN_VALUE / 2, airFrom;
 
 		Hidden(long pos, long chunk, int realId) {
 			this.pos = pos;

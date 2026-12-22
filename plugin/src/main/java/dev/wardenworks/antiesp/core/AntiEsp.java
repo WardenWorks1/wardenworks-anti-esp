@@ -558,6 +558,7 @@ public final class AntiEsp {
 		List<UUID> hidden = new ArrayList<>(v.hiddenUuids);
 		v.hiddenUuids.clear();
 		v.riders.clear();
+		v.tags.clear();
 		v.resetEntities();
 		if (pl != null) for (UUID u : new ArrayList<>(v.taken.keySet())) giveBack(v, p, pl, u);
 		for (UUID u : hidden) {
@@ -891,11 +892,7 @@ public final class AntiEsp {
 		long a = Keys.pos(va.getBlockX(), va.getBlockY(), va.getBlockZ()), b = Keys.pos(vb.getBlockX(), vb.getBlockY(), vb.getBlockZ());
 		boolean swap = viewer.getEntityId() > p.getEntityId();
 		long key = (long) (swap ? p : viewer).getEntityId() << 32 | (swap ? viewer : p).getEntityId() & 0xffffffffL;
-		if (airTick != tick) {
-			airTick = tick;
-			airSteps = 0;
-			if (tick % 200 == 0) AIR.values().removeIf(old -> tick - old.tick > 200);
-		}
+		airTurn();
 		long from = swap ? b : a, to = swap ? a : b;
 		Air r = AIR.get(key);
 		// No, but one of them moved since: asked again soon, their name tag may have to come back.
@@ -909,6 +906,32 @@ public final class AntiEsp {
 		r.to = to;
 		r.yes = yes;
 		return yes;
+	}
+
+	/** Chests etc. close by that touch the air you're in show too, not only the ones in sight. */
+	private static boolean sameAirBlock(Player p, CaveMap occ, int x, int y, int z, Viewer.Hidden h) {
+		double max = config.sameAirDistance;
+		if (max <= 0) return false;
+		Location eye = p.getEyeLocation();
+		double dx = eye.getX() - x - 0.5, dy = eye.getY() - y - 0.5, dz = eye.getZ() - z - 0.5;
+		if (dx * dx + dy * dy + dz * dz > max * max) return false;
+		long from = Keys.pos(eye.getBlockX(), eye.getBlockY(), eye.getBlockZ());
+		// The same spot as last time: only asked again now and then (something may have been dug open).
+		if (tick - h.airAt < (h.airFrom == from ? 40 : 8)) return false;
+		airTurn();
+		if (airSteps > AIR_STEPS / 2) return false; // the rest is for players
+		h.airAt = tick;
+		h.airFrom = from;
+		boolean yes = dev.wardenworks.antiesp.los.SameAir.touches(occ, eye.getX(), eye.getY(), eye.getZ(), x, y, z, 2000);
+		airSteps += dev.wardenworks.antiesp.los.SameAir.steps();
+		return yes;
+	}
+
+	private static void airTurn() {
+		if (airTick == tick) return;
+		airTick = tick;
+		airSteps = 0;
+		if (tick % 200 == 0) AIR.values().removeIf(old -> tick - old.tick > 200);
 	}
 
 	/**
@@ -1114,22 +1137,68 @@ public final class AntiEsp {
 	private static void hideRiders(Viewer v, Player p, Plugin pl, Entity e, UUID root) {
 		for (Entity r : e.getPassengers()) {
 			if (r instanceof Player || Rules.hideableEntity(r)) continue; // checked on their own
-			if (!r.isVisibleByDefault()) {
-				takeBack(v, p, r, root);
-				hideRiders(v, p, pl, r, root);
-				continue;
-			}
-			if (!v.riders.containsKey(r.getUniqueId()) && v.hiddenUuids.add(r.getUniqueId())) {
-				v.riders.put(r.getUniqueId(), root);
-				try {
-					p.hideEntity(pl, r);
-				} catch (Throwable t) {
-					v.riders.remove(r.getUniqueId());
-					v.hiddenUuids.remove(r.getUniqueId());
-				}
-			}
+			hideRider(v, p, pl, r, root);
 			hideRiders(v, p, pl, r, root);
 		}
+		if (e instanceof Player t) {
+			for (org.bukkit.entity.TextDisplay tag : tagsOf(t)) {
+				hideRider(v, p, pl, tag, root);
+				if (v.riders.containsKey(tag.getUniqueId())) v.tags.put(tag.getUniqueId(), tick);
+			}
+		}
+	}
+
+	private static void hideRider(Viewer v, Player p, Plugin pl, Entity r, UUID root) {
+		if (!r.isVisibleByDefault()) {
+			takeBack(v, p, r, root);
+		} else if (!v.riders.containsKey(r.getUniqueId()) && v.hiddenUuids.add(r.getUniqueId())) {
+			v.riders.put(r.getUniqueId(), root);
+			try {
+				p.hideEntity(pl, r);
+			} catch (Throwable t) {
+				v.riders.remove(r.getUniqueId());
+				v.hiddenUuids.remove(r.getUniqueId());
+			}
+		}
+	}
+
+	/** A player's name tags that follow them, as of `at`. */
+	private record Tags(long at, List<org.bukkit.entity.TextDisplay> list) {
+	}
+
+	private static final java.util.Map<UUID, Tags> TAGS = new java.util.HashMap<>();
+
+	/**
+	 * Name tags some plugins move along above a player's head instead of putting them on the player. They have a
+	 * teleport duration, to move smoothly: text that just hangs somewhere doesn't, and is left alone.
+	 */
+	private static List<org.bukkit.entity.TextDisplay> tagsOf(Player t) {
+		Tags last = TAGS.get(t.getUniqueId());
+		if (last != null && tick - last.at < 5) return last.list;
+		List<org.bukkit.entity.TextDisplay> out = new ArrayList<>(2);
+		try {
+			List<Entity> near = t.getNearbyEntities(3, 4, 3);
+			for (Entity n : near) {
+				if (!(n instanceof org.bukkit.entity.TextDisplay d) || d.getVehicle() != null || d.getTeleportDuration() <= 0) continue;
+				double mine = fromHead(d, t);
+				if (mine > 1.5 * 1.5) continue;
+				boolean others = false;
+				for (Entity o : near) if (o instanceof Player && fromHead(d, o) < mine) others = true;
+				if (!others) out.add(d);
+			}
+		} catch (Throwable ignored) {
+			// Folia: another region
+		}
+		if (tick % 200 == 0) TAGS.values().removeIf(old -> tick - old.at > 200);
+		TAGS.put(t.getUniqueId(), new Tags(tick, out));
+		return out;
+	}
+
+	/** How far (squared) this is from just above their head. */
+	private static double fromHead(Entity tag, Entity of) {
+		Location a = tag.getLocation(), b = of.getLocation();
+		double dx = a.getX() - b.getX(), dy = a.getY() - b.getY() - of.getHeight() - 0.3, dz = a.getZ() - b.getZ();
+		return dx * dx + dy * dy + dz * dz;
 	}
 
 	/**
@@ -1154,6 +1223,7 @@ public final class AntiEsp {
 	/** Undoes hiding a rider. */
 	private static void giveBack(Viewer v, Player p, Plugin pl, UUID id) {
 		v.hiddenUuids.remove(id);
+		v.tags.remove(id);
 		List<Plugin> by = v.taken.remove(id);
 		Entity r = find(id);
 		if (r == null) return;
@@ -1174,6 +1244,8 @@ public final class AntiEsp {
 			Entity on = r;
 			for (int i = 0; i < 16 && on != null && on != root; i++) on = on.getVehicle();
 			if (on == root) continue;
+			Long followed = v.tags.get(en.getKey());
+			if (r != null && followed != null && tick - followed < 20) continue; // follows them, doesn't ride
 			it.remove();
 			giveBack(v, p, pl, en.getKey());
 		}
@@ -1428,8 +1500,8 @@ public final class AntiEsp {
 				if (pair.visible) show(v, p, e);
 				else hide(v, p, e);
 			} else if (!pair.visible && plugin != null) {
+				if (e instanceof Player || !e.getPassengers().isEmpty()) hideRiders(v, p, plugin, e, e.getUniqueId()); // got on while it was hidden
 				if (!v.riders.isEmpty()) freeRiders(v, p, plugin, e);
-				if (!e.getPassengers().isEmpty()) hideRiders(v, p, plugin, e, e.getUniqueId()); // got on while it was hidden
 			}
 			long next = entityInterval(e, el.distanceSquared(here), pair.visible, s);
 			if (pair.visible && !s) next = Math.max(1, Math.min(next, pair.lastSeen + config.hideDelayTicks - tick));
@@ -1450,7 +1522,8 @@ public final class AntiEsp {
 				continue;
 			}
 			int x = Keys.x(h.pos), y = Keys.y(h.pos), z = Keys.z(h.pos);
-			if (ex || !config.hideBlocks || !BlockTable.hideable(h.realId) || canSeeBlock(v, p, occ, x, y, z, h)) {
+			if (ex || !config.hideBlocks || !BlockTable.hideable(h.realId) || canSeeBlock(v, p, occ, x, y, z, h)
+					|| sameAirBlock(p, occ, x, y, z, h)) {
 				reveal(v, x, y, z, h.realId);
 				continue;
 			}

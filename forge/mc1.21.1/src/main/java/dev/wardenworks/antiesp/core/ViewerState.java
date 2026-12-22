@@ -40,6 +40,8 @@ public final class ViewerState {
 		boolean dead;
 		long sig;
 		long checkedAt = Long.MIN_VALUE / 2;
+		/** Last asked if it touches the air they're in, and from which block. */
+		long airAt = Long.MIN_VALUE / 2, airFrom;
 
 		Hidden(long pos, long chunk) {
 			this.pos = pos;
