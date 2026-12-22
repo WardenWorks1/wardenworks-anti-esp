@@ -103,6 +103,8 @@ public final class Viewer {
 	final it.unimi.dsi.fastutil.ints.IntOpenHashSet cracks = new it.unimi.dsi.fastutil.ints.IntOpenHashSet();
 	/** Entities this player was told to forget through Bukkit's hideEntity (shown again when they're done with). */
 	final Set<UUID> hiddenUuids = new java.util.HashSet<>();
+	/** Riders another plugin showed this player, hidden for now: which plugins (see AntiEsp.takeBack). */
+	final java.util.Map<UUID, java.util.List<org.bukkit.plugin.Plugin>> taken = new java.util.HashMap<>();
 	/** Riders hidden along with the entity they ride (name tag displays and the like), and that entity. Also in hiddenUuids. */
 	final java.util.HashMap<UUID, UUID> riders = new java.util.HashMap<>();
 

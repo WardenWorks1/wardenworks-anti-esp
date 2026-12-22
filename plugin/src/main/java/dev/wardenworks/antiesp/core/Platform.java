@@ -22,6 +22,33 @@ public final class Platform {
 		}
 	}
 
+	/** Which plugins show this player an entity that's hidden by default. Bukkit has no way to ask, so it's read from its list. */
+	@SuppressWarnings("unchecked")
+	static java.util.List<Plugin> shownBy(Player p, org.bukkit.entity.Entity e) {
+		java.util.List<Plugin> out = new java.util.ArrayList<>();
+		try {
+			if (shownField == null) {
+				Class<?> c = p.getClass();
+				while (!c.getSimpleName().equals("CraftPlayer")) c = c.getSuperclass();
+				java.lang.reflect.Field f = c.getDeclaredField("invertedVisibilityEntities");
+				f.setAccessible(true);
+				shownField = f;
+			}
+			var by = ((java.util.Map<java.util.UUID, java.util.Set<java.lang.ref.WeakReference<Plugin>>>) shownField.get(p)).get(e.getUniqueId());
+			if (by != null) {
+				for (var ref : by) {
+					Plugin o = ref.get();
+					if (o != null && o.isEnabled()) out.add(o);
+				}
+			}
+		} catch (Throwable t) {
+			// Not there on this server: such riders are left alone.
+		}
+		return out;
+	}
+
+	private static java.lang.reflect.@org.jetbrains.annotations.Nullable Field shownField;
+
 	private static final boolean UNTRACK_EVENT = has("io.papermc.paper.event.player.PlayerUntrackEntityEvent");
 
 	/** Tells other plugins (custom name tags, say) that this player no longer sees that one. Paper only. */

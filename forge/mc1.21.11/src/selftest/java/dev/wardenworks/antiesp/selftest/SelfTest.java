@@ -222,7 +222,10 @@ public final class SelfTest {
 			String only = System.getProperty("wardenworks.selftest.only", "");
 			// The strict "only what you can see" checks are for the sight itself: patches (caveRevealGroup) are off except in
 			// groups(), which checks them.
-			then(() -> AntiEsp.config.caveRevealGroup = 0);
+			then(() -> {
+				AntiEsp.config.caveRevealGroup = 0;
+				AntiEsp.config.sameAirDistance = 0;
+			});
 			// Monsters that come at night kill spies halfway through (a dead spy fails whatever is checked next).
 			then(() -> {
 				level.getGameRules().set(net.minecraft.world.level.gamerules.GameRules.SPAWN_MOBS, false, server);
@@ -257,6 +260,7 @@ public final class SelfTest {
 				for (Entity e : level.getEntities((Entity) null, new AABB(at(-60, -5, -60).getCenter(), at(60, 30, 60).getCenter()), e -> !(e instanceof net.minecraft.world.entity.player.Player))) e.discard();
 				fill(at(10, 0, -8), at(10, 8, 8), Blocks.STONE.defaultBlockState());
 				AntiEsp.config.hideDelayTicks = 20;
+				AntiEsp.config.sameAirDistance = 0; // the walls in here don't go on forever
 			});
 			then(() -> {
 				a = spy("SpyA", at(0, 0, 0), -90);
@@ -1012,6 +1016,7 @@ public final class SelfTest {
 			com.google.gson.JsonObject viz = new com.google.gson.JsonObject();
 			then(() -> {
 				AntiEsp.config.hideDelayTicks = 20;
+				AntiEsp.config.sameAirDistance = 0; // the walls in here don't go on forever
 				AntiEsp.config.caveRevealGroup = 0; // strict checks below are for the sight itself
 				// Land spots near spawn (skip water), at least 120 blocks apart, with the ground around them generated.
 				BlockPos sp = level.getRespawnData().pos();

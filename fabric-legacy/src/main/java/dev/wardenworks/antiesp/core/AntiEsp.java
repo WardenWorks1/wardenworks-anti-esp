@@ -296,7 +296,7 @@ public final class AntiEsp {
 	/** Can the player see this entity right now (or is it one they always see)? */
 	static boolean seen(ServerPlayer viewer, ViewerState v, Entity target, WorldOccluder occ) {
 		if (alwaysShowGroup(viewer, target)) return true;
-		return entityLos(origins(viewer, v, occ), occ, entityBox(target, occ), target, 2);
+		return entityLos(origins(viewer, v, occ), occ, entityBox(target, occ), target, 2) || sameAir(viewer, target, occ);
 	}
 
 	/** Same as seen(), but reuses the last answer when neither side moved and no blocks changed in between. */
@@ -309,14 +309,65 @@ public final class AntiEsp {
 		if (p.sig == sig && (p.lastFine >= fine || p.lastResult) && tick - p.checkedAt < MAX_REUSE && !Changes.changedSince(Compat.level(viewer), p.checkedAt,
 				Math.min(o.min(0), box.minX) - 1, Math.min(o.min(2), box.minZ) - 1, Math.max(o.max(0), box.maxX) + 1, Math.max(o.max(2), box.maxZ) + 1)) {
 			skips++;
-			return p.lastResult;
+			return p.lastResult || sameAir(viewer, target, occ);
 		}
 		boolean r = entityLos(o, occ, box, target, fine);
 		p.sig = sig;
 		p.lastFine = fine;
 		p.checkedAt = tick;
 		p.lastResult = r;
-		return r;
+		return r || sameAir(viewer, target, occ);
+	}
+
+	/** Whether two players are in the same air, for both of them. */
+	private static final class Air {
+		long tick, from, to;
+		boolean yes;
+	}
+
+	private static final it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<Air> AIR = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
+	/** Most blocks to look at for this in a tick, all players together (about a millisecond). */
+	private static final int AIR_STEPS = 20000;
+	private static long airTick;
+	private static int airSteps;
+
+	/**
+	 * Players close by in the same open air stay in sight, also round a corner or behind a wall: without Anti-ESP you'd
+	 * see their name tag there. Not while they sneak or are invisible, there's no tag to see then.
+	 */
+	private static boolean sameAir(ServerPlayer viewer, Entity target, WorldOccluder occ) {
+		if (config.sameAirDistance <= 0) return false;
+		if (target.getRootVehicle() == target && !target.isVehicle()) return target instanceof net.minecraft.world.entity.player.Player p && airBetween(viewer, p, occ);
+		// Riding together: the same for each of them.
+		for (Entity m : target.getRootVehicle().getSelfAndPassengers().toList()) if (m instanceof net.minecraft.world.entity.player.Player p && airBetween(viewer, p, occ)) return true;
+		return false;
+	}
+
+	private static boolean airBetween(ServerPlayer viewer, net.minecraft.world.entity.player.Player p, WorldOccluder occ) {
+		double max = config.sameAirDistance;
+		if (p == viewer || p.isDiscrete() || p.isInvisible() || viewer.distanceToSqr(p) > max * max) return false;
+		Vec3 va = viewer.getEyePosition(), vb = p.getEyePosition();
+		long a = BlockPos.containing(va).asLong(), b = BlockPos.containing(vb).asLong();
+		boolean swap = viewer.getId() > p.getId();
+		long key = (long) (swap ? p : viewer).getId() << 32 | (swap ? viewer : p).getId() & 0xffffffffL;
+		if (airTick != tick) {
+			airTick = tick;
+			airSteps = 0;
+			if (tick % 200 == 0) AIR.values().removeIf(old -> tick - old.tick > 200);
+		}
+		long from = swap ? b : a, to = swap ? a : b;
+		Air r = AIR.get(key);
+		// No, but one of them moved since: asked again soon, their name tag may have to come back.
+		if (r != null && tick - r.tick < (r.yes || (r.from == from && r.to == to) ? 10 : 2)) return r.yes;
+		if (airSteps > AIR_STEPS) return r != null && r.yes;
+		boolean yes = dev.wardenworks.antiesp.los.SameAir.connected(occ, va.x, va.y, va.z, vb.x, vb.y, vb.z);
+		airSteps += dev.wardenworks.antiesp.los.SameAir.steps();
+		if (r == null) AIR.put(key, r = new Air());
+		r.tick = tick;
+		r.from = from;
+		r.to = to;
+		r.yes = yes;
+		return yes;
 	}
 
 	/**
@@ -327,7 +378,7 @@ public final class AntiEsp {
 	private static int fineTurn(Entity e, int looks, double distSq) {
 		int turn = looks + e.getId();
 		if (!(e instanceof net.minecraft.world.entity.player.Player)) return turn % 3 == 0 ? 1 : 0;
-		return turn % 3 == 0 ? 2 : distSq <= 16 * 16 || (turn & 1) == 0 ? 1 : 0;
+		return turn % 3 == 0 || distSq <= 32 * 32 ? 2 : (turn & 1) == 0 ? 1 : 0;
 	}
 
 	private static long boxHash(AABB b) {

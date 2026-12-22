@@ -184,6 +184,7 @@ public final class AntiEsp {
 						}
 					}
 				}
+				if (!stopping) for (UUID u : new ArrayList<>(v.taken.keySet())) giveBack(v, p, pl, u);
 				for (UUID u : v.hiddenUuids) {
 					Entity e = Bukkit.getEntity(u);
 					if (e != null) {
@@ -558,6 +559,7 @@ public final class AntiEsp {
 		v.hiddenUuids.clear();
 		v.riders.clear();
 		v.resetEntities();
+		if (pl != null) for (UUID u : new ArrayList<>(v.taken.keySet())) giveBack(v, p, pl, u);
 		for (UUID u : hidden) {
 			Entity e = find(u);
 			if (e == null || pl == null) continue;
@@ -856,6 +858,59 @@ public final class AntiEsp {
 		return box;
 	}
 
+	/** Whether two players are in the same air, for both of them. */
+	private static final class Air {
+		long tick, from, to;
+		boolean yes;
+	}
+
+	private static final it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<Air> AIR = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
+	/** Most blocks to look at for this in a tick, all players together (about a millisecond). */
+	private static final int AIR_STEPS = 20000;
+	private static long airTick;
+	private static int airSteps;
+
+	/**
+	 * Players close by in the same open air stay in sight, also round a corner or behind a wall: without Anti-ESP you'd
+	 * see their name tag there. Not while they sneak or are invisible, there's no tag to see then.
+	 */
+	private static boolean sameAir(Player viewer, Entity target, CaveMap occ) {
+		if (config.sameAirDistance <= 0) return false;
+		if (root(target) == target && target.getPassengers().isEmpty()) return target instanceof Player t && airBetween(viewer, t, occ);
+		// Riding together: the same for each of them.
+		List<Entity> group = new ArrayList<>();
+		riders(root(target), group);
+		for (Entity m : group) if (m instanceof Player t && airBetween(viewer, t, occ)) return true;
+		return false;
+	}
+
+	private static boolean airBetween(Player viewer, Player p, CaveMap occ) {
+		double max = config.sameAirDistance;
+		if (p == viewer || p.isSneaking() || p.isInvisible() || viewer.getLocation().distanceSquared(p.getLocation()) > max * max) return false;
+		Location va = viewer.getEyeLocation(), vb = p.getEyeLocation();
+		long a = Keys.pos(va.getBlockX(), va.getBlockY(), va.getBlockZ()), b = Keys.pos(vb.getBlockX(), vb.getBlockY(), vb.getBlockZ());
+		boolean swap = viewer.getEntityId() > p.getEntityId();
+		long key = (long) (swap ? p : viewer).getEntityId() << 32 | (swap ? viewer : p).getEntityId() & 0xffffffffL;
+		if (airTick != tick) {
+			airTick = tick;
+			airSteps = 0;
+			if (tick % 200 == 0) AIR.values().removeIf(old -> tick - old.tick > 200);
+		}
+		long from = swap ? b : a, to = swap ? a : b;
+		Air r = AIR.get(key);
+		// No, but one of them moved since: asked again soon, their name tag may have to come back.
+		if (r != null && tick - r.tick < (r.yes || (r.from == from && r.to == to) ? 10 : 2)) return r.yes;
+		if (airSteps > AIR_STEPS) return r != null && r.yes;
+		boolean yes = dev.wardenworks.antiesp.los.SameAir.connected(occ, va.getX(), va.getY(), va.getZ(), vb.getX(), vb.getY(), vb.getZ());
+		airSteps += dev.wardenworks.antiesp.los.SameAir.steps();
+		if (r == null) AIR.put(key, r = new Air());
+		r.tick = tick;
+		r.from = from;
+		r.to = to;
+		r.yes = yes;
+		return yes;
+	}
+
 	/**
 	 * Whether to look at every part of them (the fine look) or only the middle and the corners. The fine one costs far
 	 * more and most of what's checked is behind solid walls, so not every check does it.
@@ -864,7 +919,7 @@ public final class AntiEsp {
 	private static int fineTurn(Entity e, int looks, double distSq) {
 		int turn = looks + e.getEntityId();
 		if (!(e instanceof Player)) return turn % 3 == 0 ? 1 : 0;
-		return turn % 3 == 0 ? 2 : distSq <= 16 * 16 || (turn & 1) == 0 ? 1 : 0;
+		return turn % 3 == 0 || distSq <= 32 * 32 ? 2 : (turn & 1) == 0 ? 1 : 0;
 	}
 
 	private static long boxHash(BoundingBox b) {
@@ -922,14 +977,14 @@ public final class AntiEsp {
 				Math.min(o.min(0), box.getMinX()) - 1, Math.min(o.min(2), box.getMinZ()) - 1,
 				Math.max(o.max(0), box.getMaxX()) + 1, Math.max(o.max(2), box.getMaxZ()) + 1)) {
 			skips++;
-			return pair.lastResult;
+			return pair.lastResult || sameAir(p, target, occ);
 		}
 		boolean r = entityLos(o, occ, box, target, fine);
 		pair.sig = sig;
 		pair.lastFine = fine;
 		pair.checkedAt = tick;
 		pair.lastResult = r;
-		return r;
+		return r || sameAir(p, target, occ);
 	}
 
 	/**
@@ -1059,7 +1114,11 @@ public final class AntiEsp {
 	private static void hideRiders(Viewer v, Player p, Plugin pl, Entity e, UUID root) {
 		for (Entity r : e.getPassengers()) {
 			if (r instanceof Player || Rules.hideableEntity(r)) continue; // checked on their own
-			if (!r.isVisibleByDefault()) continue; // another plugin's: showing it again later would show it to everyone
+			if (!r.isVisibleByDefault()) {
+				takeBack(v, p, r, root);
+				hideRiders(v, p, pl, r, root);
+				continue;
+			}
 			if (!v.riders.containsKey(r.getUniqueId()) && v.hiddenUuids.add(r.getUniqueId())) {
 				v.riders.put(r.getUniqueId(), root);
 				try {
@@ -1073,6 +1132,39 @@ public final class AntiEsp {
 		}
 	}
 
+	/**
+	 * A rider another plugin only shows to some players (its own name tag for someone, say): left alone it would hang in
+	 * the air where they were hidden. Hidden in that plugin's name, and given back the same way.
+	 */
+	private static void takeBack(Viewer v, Player p, Entity r, UUID root) {
+		if (!p.canSee(r)) return;
+		List<Plugin> by = Platform.shownBy(p, r);
+		if (by.isEmpty()) return;
+		v.riders.put(r.getUniqueId(), root);
+		v.taken.put(r.getUniqueId(), by);
+		for (Plugin o : by) {
+			try {
+				p.hideEntity(o, r);
+			} catch (Throwable ignored) {
+				// that plugin was turned off, or another region
+			}
+		}
+	}
+
+	/** Undoes hiding a rider. */
+	private static void giveBack(Viewer v, Player p, Plugin pl, UUID id) {
+		v.hiddenUuids.remove(id);
+		List<Plugin> by = v.taken.remove(id);
+		Entity r = find(id);
+		if (r == null) return;
+		try {
+			if (by == null) p.showEntity(pl, r);
+			else for (Plugin o : by) if (o.isEnabled()) p.showEntity(o, r);
+		} catch (Throwable ignored) {
+			// gone or in another region
+		}
+	}
+
 	/** Riders that got off since they were hidden: shown again. */
 	private static void freeRiders(Viewer v, Player p, Plugin pl, Entity root) {
 		for (var it = v.riders.entrySet().iterator(); it.hasNext(); ) {
@@ -1083,13 +1175,7 @@ public final class AntiEsp {
 			for (int i = 0; i < 16 && on != null && on != root; i++) on = on.getVehicle();
 			if (on == root) continue;
 			it.remove();
-			v.hiddenUuids.remove(en.getKey());
-			if (r == null) continue;
-			try {
-				p.showEntity(pl, r);
-			} catch (Throwable ignored) {
-				// gone or in another region
-			}
+			giveBack(v, p, pl, en.getKey());
 		}
 	}
 
@@ -1100,14 +1186,7 @@ public final class AntiEsp {
 			var en = it.next();
 			if (!en.getValue().equals(root)) continue;
 			it.remove();
-			v.hiddenUuids.remove(en.getKey());
-			Entity r = find(en.getKey());
-			if (r == null) continue;
-			try {
-				p.showEntity(pl, r);
-			} catch (Throwable ignored) {
-				// gone or in another region
-			}
+			giveBack(v, p, pl, en.getKey());
 		}
 	}
 
