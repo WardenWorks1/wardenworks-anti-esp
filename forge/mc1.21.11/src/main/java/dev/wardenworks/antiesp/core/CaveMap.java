@@ -21,6 +21,7 @@ import org.jspecify.annotations.Nullable;
  * can't see through it, and lava lakes would join up every deep cave).
  * Sky: everything above the highest solid block of a column. A narrow hole (a dug shaft, a sinkhole) only counts as sky
  * near its top: looking down it from outside you see its walls, not the caves it passes on the way down.
+ * The Nether has a roof and the End has nothing under its islands: in those, any big space is what the sky is elsewhere.
  * Open: see-through blocks you can reach from the sky in at most K steps through see-through blocks.
  * Always real: sky, open blocks, and every block touching them (the surface, cave mouths, walls you can see).
  * Hidden ("hideable"): everything else. A player gets hidden blocks as solid fill unless they're near them
@@ -46,6 +47,8 @@ final class CaveMap {
 	private static final byte ENTRANCE = (byte) 0xFE;
 
 	final ServerLevel level;
+	/** Open is any big space here, not only what's near the sky (Nether and End). */
+	final boolean bySpace;
 	/** Goes up whenever a block turns solid or see-through, or a chunk loads, unloads or is worked out again. */
 	int version;
 	final int minY, maxY, minSection, sectionCount;
@@ -83,6 +86,7 @@ final class CaveMap {
 
 	CaveMap(ServerLevel level, int k) {
 		this.level = level;
+		this.bySpace = level.dimensionType().hasCeiling() || level.dimension() == net.minecraft.world.level.Level.END;
 		this.minY = level.getMinY();
 		this.maxY = level.getMaxY();
 		this.minSection = level.getMinSectionY();
@@ -244,16 +248,47 @@ final class CaveMap {
 		flips.add(pos.asLong());
 		flipOpen.add(open);
 		if (open) opening.add(pos.asLong());
-		markAround(cx, cz);
+		markAround(cx, cz, true);
 	}
 
-	/** Answers for this chunk and the ones next to it may have changed. */
-	void markAround(int cx, int cz) {
+	/** A block changed (or a chunk came or went): the chunks around it have to be worked out again. */
+	private void markAround(int cx, int cz, boolean canWait) {
 		for (int dx = -1; dx <= 1; dx++) {
 			for (int dz = -1; dz <= 1; dz++) {
 				long key = ChunkPos.asLong(cx + dx, cz + dz);
-				if (chunks.containsKey(key)) dirty.add(key);
+				if (!chunks.containsKey(key)) continue;
+				if (bySpace && (canWait || !allAround(cx + dx, cz + dz))) {
+					later.putIfAbsent(key, AntiEsp.now() + LATER);
+				} else {
+					dirty.add(key);
+					later.remove(key);
+				}
 			}
+		}
+	}
+
+	/** Are all the chunks around this one loaded? Until then its edges aren't final. */
+	private boolean allAround(int cx, int cz) {
+		for (int dx = -1; dx <= 1; dx++) for (int dz = -1; dz <= 1; dz++) if (chunk(cx + dx, cz + dz) == null) return false;
+		return true;
+	}
+
+	/** Ticks that can wait, and how many chunks at most get their turn in a tick. */
+	private static final int LATER = 10, LATER_PER_TICK = 4;
+	/**
+	 * Nether and End only: chunks to work out again a bit later, and from when. Lava flows all the time there, and this
+	 * takes longer than it does elsewhere. What a player digs open or looks into doesn't wait for it.
+	 */
+	private final java.util.LinkedHashMap<Long, Long> later = new java.util.LinkedHashMap<>();
+
+	void laterTick() {
+		if (later.isEmpty()) return;
+		int n = LATER_PER_TICK;
+		for (var it = later.entrySet().iterator(); it.hasNext() && n > 0; n--) {
+			var e = it.next();
+			if (e.getValue() > AntiEsp.now()) break;
+			it.remove();
+			if (chunks.containsKey((long) e.getKey())) dirty.add((long) e.getKey());
 		}
 	}
 
@@ -264,7 +299,8 @@ final class CaveMap {
 		see.remove(key);
 		chunks.remove(key);
 		dirty.remove(key);
-		markAround(chunk.getPos().x, chunk.getPos().z);
+		later.remove(key);
+		markAround(chunk.getPos().x, chunk.getPos().z, false);
 	}
 
 	void unloaded(LevelChunk chunk) {
@@ -274,7 +310,8 @@ final class CaveMap {
 		see.remove(key);
 		chunks.remove(key);
 		dirty.remove(key);
-		markAround(chunk.getPos().x, chunk.getPos().z);
+		later.remove(key);
+		markAround(chunk.getPos().x, chunk.getPos().z, true);
 	}
 
 	// ---------------------------------------------------------------- the work
@@ -284,6 +321,7 @@ final class CaveMap {
 	 * as solid ground with no sky, so nothing is shown by mistake; they're re-checked when they load).
 	 */
 	ChunkCaves classify(LevelChunk chunk) {
+		if (bySpace) return classifyBySpace(chunk);
 		long t0 = System.nanoTime();
 		final int K = k;
 		final int W = K + 3;
@@ -507,6 +545,112 @@ final class CaveMap {
 		return new ChunkCaves(hideable, entrances.toLongArray());
 	}
 
+	/** A space at least this wide and high (in blocks) is a cavern, not a tunnel or a room. */
+	private static final int WIDE = 7, HIGH = 6;
+	/** Scratch for classifyBySpace(): one long per row along x. */
+	private long[] air = new long[0], open = new long[0], next = new long[0];
+
+	/**
+	 * The same for the Nether and the End. Open is every spot in a big space (WIDE x HIGH x WIDE without anything
+	 * solid), and the see-through blocks up to K steps from one. Works on whole rows of blocks at once.
+	 */
+	private ChunkCaves classifyBySpace(LevelChunk chunk) {
+		long t0 = System.nanoTime();
+		final int K = k, W = Math.min(16, K + WIDE), size = 16 + 2 * W, stride = size + 2;
+		final int cx = chunk.getPos().x, cz = chunk.getPos().z;
+		LevelChunk[] around = new LevelChunk[9];
+		long[][][] near = new long[9][][];
+		int secs = 0;
+		for (int i = 0; i < 9; i++) {
+			LevelChunk c = around[i] = i == 4 ? chunk : chunk(cx + i % 3 - 1, cz + i / 3 - 1);
+			if (c == null) continue;
+			for (int s = sectionCount - 1; s >= secs; s--) if (see(c, s) != Bits.FULL) secs = s + 1;
+		}
+		for (int i = 0; i < 9; i++) {
+			if (around[i] == null) continue;
+			for (int s = 0; s < secs; s++) see(around[i], s);
+			near[i] = see.get(around[i].getPos().toLong());
+		}
+		// Nothing but air above this.
+		final int height = Math.min(secs * 16 + HIGH + 2, sectionCount * 16), n = (height + 2) * stride;
+		if (air.length < n) {
+			air = new long[n];
+			open = new long[n];
+			next = new long[n];
+		}
+		long[] air = this.air, a = open, b = next;
+		Arrays.fill(air, 0, n, 0);
+		for (int lz = 0; lz < size; lz++) {
+			int wz = lz - W + 16;
+			for (int c = 0; c < 3; c++) {
+				long[][] bits = near[(wz >> 4) * 3 + c];
+				if (bits == null) continue; // not loaded: like solid ground
+				int shift = c * 16 - 16 + W, z = wz & 15;
+				for (int y = 0; y < height; y++) {
+					long row = (y >> 4 < secs ? bits[y >> 4] : Bits.FULL)[(y & 15) << 2 | z >> 2] >>> ((z & 3) << 4) & 0xFFFF;
+					air[(y + 1) * stride + lz + 1] |= shift >= 0 ? row << shift : row >>> -shift;
+				}
+			}
+		}
+		long in = size == 64 ? -1L : (1L << size) - 1;
+		for (int i = 0; i < n; i++) air[i] &= in;
+		// Spots with nothing solid from here to WIDE - 1 further along x and z and HIGH - 1 up...
+		for (int i = 0; i < n; i++) {
+			long v = air[i];
+			v &= v >>> 1;
+			v &= v >>> 2;
+			a[i] = v & v >>> 3;
+		}
+		for (int by : new int[] {1, 2, 3, stride, 2 * stride, 2 * stride}) {
+			for (int i = 0; i < n - by; i++) a[i] &= a[i + by];
+			Arrays.fill(a, n - by, n, 0);
+		}
+		// ...and all of that space.
+		for (int by : new int[] {1, 2, 3, stride, 2 * stride, 2 * stride}) for (int i = n - 1; i >= by; i--) a[i] |= a[i - by];
+		for (int i = 0; i < n; i++) {
+			long v = a[i];
+			v |= v << 1;
+			v |= v << 2;
+			a[i] = (v | v << 3) & air[i];
+		}
+		int from = stride + 1, to = n - stride - 1;
+		b[0] = 0;
+		for (int step = 0; step < K; step++) {
+			long changed = 0;
+			Arrays.fill(b, 0, from, 0);
+			Arrays.fill(b, to, n, 0);
+			for (int i = from; i < to; i++) {
+				long v = a[i], w = (v | v << 1 | v >>> 1 | a[i - 1] | a[i + 1] | a[i - stride] | a[i + stride]) & air[i];
+				b[i] = w;
+				changed |= w ^ v;
+			}
+			long[] t = a;
+			a = b;
+			b = t;
+			if (changed == 0) break;
+		}
+		long[][] hideable = new long[sectionCount][];
+		LongArrayList entrances = new LongArrayList();
+		for (int s = 0; s << 4 < height; s++) {
+			long[] h = new long[Bits.WORDS];
+			for (int y = s << 4; y < Math.min(height, (s + 1) << 4); y++) {
+				for (int z = 0; z < 16; z++) {
+					int i = (y + 1) * stride + z + W + 1;
+					long v = a[i], round = v << 1 | v >>> 1 | a[i - 1] | a[i + 1] | a[i - stride] | a[i + stride];
+					long shown = (v | round & ~air[i]) >>> W & 0xFFFF;
+					h[(y & 15) << 2 | z >> 2] |= (~shown & 0xFFFF) << ((z & 3) << 4);
+					for (long e = (round & air[i] & ~v) >>> W & 0xFFFF; e != 0; e &= e - 1) {
+						entrances.add(BlockPos.asLong((cx << 4) + Long.numberOfTrailingZeros(e), minY + y, (cz << 4) + z));
+					}
+				}
+			}
+			hideable[s] = Bits.isEmpty(h) ? null : Bits.compact(h);
+			if (hideable[s] != null) topHidden = Math.max(topHidden, ((minSection + s) << 4) + 15);
+		}
+		Caves.classified++;
+		Caves.classifyNanos += System.nanoTime() - t0;
+		return new ChunkCaves(hideable, entrances.toLongArray());
+	}
 	/** Marks a block of the chunk being classified (core coordinates 0..15) as always real. */
 	private void markCore(long[][] marks, int x, int y, int z) {
 		if (x < 0 || z < 0 || x > 15 || z > 15 || y < minY || y > maxY) return;

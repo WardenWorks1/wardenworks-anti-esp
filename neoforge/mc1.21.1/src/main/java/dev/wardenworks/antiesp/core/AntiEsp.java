@@ -228,12 +228,23 @@ public final class AntiEsp {
 		return v.bypass;
 	}
 
+	/**
+	 * Teammates and pets. A scoreboard team only counts when friendly fire is off for it: rank mods put everyone with the
+	 * same rank in one team, and those can still hurt each other.
+	 */
+	private static boolean allied(ServerPlayer viewer, Entity target) {
+		net.minecraft.world.scores.Team t = viewer.getTeam();
+		if (t != null && t.isAlliedTo(target.getTeam())) return !t.isAllowFriendlyFire() || target instanceof net.minecraft.world.entity.OwnableEntity o && o.getOwner() == viewer;
+		return viewer.isAlliedTo(target) || target.isAlliedTo(viewer);
+	}
+
 	/** Things a player is always allowed to see, walls or not. */
 	static boolean alwaysShow(ServerPlayer viewer, Entity target) {
 		Entity root = target.getRootVehicle();
 		if (root == viewer.getRootVehicle()) return true; // riding together
 		if (config.showGlowing && (target.isCurrentlyGlowing() || root.isCurrentlyGlowing())) return true;
-		if (config.showTeammates && (viewer.isAlliedTo(target) || target.isAlliedTo(viewer))) return true;
+		if (target instanceof net.minecraft.world.entity.projectile.Projectile shot && shot.getOwner() == viewer) return true; // their own arrow or pearl
+		if (config.showTeammates && allied(viewer, target)) return true;
 		if (Teammates.close(viewer, target)) return true; // played together: through walls, this close
 		if (target instanceof Leashable l && l.getLeashHolder() == viewer) return true;
 		if (config.combatShowTicks > 0 && target instanceof LivingEntity le) {
@@ -306,14 +317,14 @@ public final class AntiEsp {
 		if (p.sig == sig && (p.lastFine >= fine || p.lastResult) && tick - p.checkedAt < MAX_REUSE && !Changes.changedSince(viewer.level(), p.checkedAt,
 				Math.min(o.min(0), box.minX) - 1, Math.min(o.min(2), box.minZ) - 1, Math.max(o.max(0), box.maxX) + 1, Math.max(o.max(2), box.maxZ) + 1)) {
 			skips++;
-			return p.lastResult || sameAir(viewer, target, occ);
+			return p.lastResult || sameAir(viewer, target, occ) || sameAirItem(viewer, p, target, occ);
 		}
 		boolean r = entityLos(o, occ, box, target, fine);
 		p.sig = sig;
 		p.lastFine = fine;
 		p.checkedAt = tick;
 		p.lastResult = r;
-		return r || sameAir(viewer, target, occ);
+		return r || sameAir(viewer, target, occ) || sameAirItem(viewer, p, target, occ);
 	}
 
 	/** Whether two players are in the same air, for both of them. */
@@ -361,6 +372,25 @@ public final class AntiEsp {
 		r.to = to;
 		r.yes = yes;
 		return yes;
+	}
+
+	/** Things on the ground close by in the same open air show too, not only the ones in sight. */
+	private static boolean sameAirItem(ServerPlayer viewer, ViewerState.Pair p, Entity item, WorldOccluder occ) {
+		double max = config.sameAirDistance;
+		if (max <= 0 || !(item instanceof net.minecraft.world.entity.item.ItemEntity)) return false;
+		Vec3 eye = viewer.getEyePosition();
+		if (eye.distanceToSqr(item.getX(), item.getY(), item.getZ()) > max * max) return false;
+		BlockPos at = item.blockPosition();
+		long from = BlockPos.containing(eye).asLong(), to = at.asLong();
+		if (tick - p.airAt < (p.airFrom == from && p.airTo == to ? 40 : p.airYes ? 15 : 8)) return p.airYes;
+		airTurn();
+		if (airSteps > AIR_STEPS / 2) return p.airYes; // the rest is for players
+		p.airAt = tick;
+		p.airFrom = from;
+		p.airTo = to;
+		p.airYes = dev.wardenworks.antiesp.los.SameAir.touches(occ, eye.x, eye.y, eye.z, at.getX(), at.getY(), at.getZ(), 2000);
+		airSteps += dev.wardenworks.antiesp.los.SameAir.steps();
+		return p.airYes;
 	}
 
 	/** Chests etc. close by that touch the air you're in show too, not only the ones in sight. */
@@ -484,6 +514,8 @@ public final class AntiEsp {
 		boolean player = e instanceof net.minecraft.world.entity.player.Player;
 		if (visible) return seen ? player ? 5 : 10 : player ? 2 : 5;
 		if (player) return distSq <= 32 * 32 ? 1 : distSq <= 64 * 64 ? 2 : 4;
+		if (e instanceof net.minecraft.world.entity.projectile.Projectile) return distSq <= 64 * 64 ? 1 : 2; // fast, and there are few
+		if (e instanceof net.minecraft.world.entity.item.ItemEntity || e instanceof net.minecraft.world.entity.ExperienceOrb) return distSq <= 16 * 16 ? 2 : distSq <= 32 * 32 ? 4 : distSq <= 64 * 64 ? 10 : 20;
 		return distSq <= 16 * 16 ? 1 : distSq <= 32 * 32 ? 2 : distSq <= 64 * 64 ? 4 : 8;
 	}
 
@@ -513,13 +545,13 @@ public final class AntiEsp {
 			}
 			if (p == null) {
 				p = v.newPair(target);
-				boolean seen = seen(viewer, v, target, occluder(viewer.serverLevel()));
+				boolean seen = seen(viewer, v, target, occluder(viewer.serverLevel())) || sameAirItem(viewer, p, target, occluder(viewer.serverLevel()));
 				p.lastSeen = seen ? tick : Long.MIN_VALUE / 4;
 				v.setVisible(p, seen);
 				p.epoch = v.epoch;
 				v.schedule(p, tick + entityInterval(target, viewer.distanceToSqr(target), seen, seen));
 			} else if (!p.visible && p.epoch != v.epoch) {
-				apply(v, p, seen(viewer, v, target, occluder(viewer.serverLevel())));
+				apply(v, p, seen(viewer, v, target, occluder(viewer.serverLevel())) || sameAirItem(viewer, p, target, occluder(viewer.serverLevel())));
 				p.epoch = v.epoch;
 			}
 			return p.visible;
@@ -565,12 +597,24 @@ public final class AntiEsp {
 			if (!Rules.hideableEntity(source, config)) return false;
 			ViewerState v = view(receiver);
 			if (exempt(receiver, v)) return false;
-			if (config.showTeammates && (receiver.isAlliedTo(source) || source.isAlliedTo(receiver))) return false;
+			if (config.showTeammates && allied(receiver, source)) return false;
 			return !v.isEntityVisible(source.getId());
 		} catch (Throwable t) {
 			problem(t);
 			return false;
 		}
+	}
+
+	/** Does this player see something blow up here? */
+	public static boolean explosionSeen(ServerPlayer viewer, double x, double y, double z) {
+		ViewerState v = view(viewer);
+		if (!config.hide.other || exempt(viewer, v)) return true;
+		if (Caves.covered(viewer, BlockPos.containing(x, y, z))) return false;
+		WorldOccluder occ = occluder(viewer.serverLevel());
+		LineOfSight.Origins o = origins(viewer, v, occ);
+		double r = 0.5;
+		return LineOfSight.distanceToBox(o.eyeX(), o.eyeY(), o.eyeZ(), x, y, z, x, y, z) <= Math.max(6, config.alwaysVisibleDistance)
+				|| LineOfSight.canSeeBox(o, occ, x - r, y - r, z - r, x + r, y + r, z + r, o.count, o.main);
 	}
 
 	// ---------------------------------------------------------------- every tick
@@ -865,12 +909,13 @@ public final class AntiEsp {
 		return d <= 16 * 16 ? 2 : d <= 32 * 32 ? 4 : d <= 64 * 64 ? 8 : d <= 128 * 128 ? 16 : 32;
 	}
 
-	/** The other half of a double chest, or null. */
+	/** The other half of a double chest or a bed, or null. */
 	private static @Nullable BlockPos otherHalf(BlockPos pos, BlockState state) {
 		if (state.getBlock() instanceof ChestBlock && state.hasProperty(ChestBlock.TYPE)
 				&& state.getValue(ChestBlock.TYPE) != ChestType.SINGLE) {
 			return pos.relative(ChestBlock.getConnectedDirection(state));
 		}
+		if (state.getBlock() instanceof net.minecraft.world.level.block.BedBlock) return pos.relative(net.minecraft.world.level.block.BedBlock.getConnectedDirection(state));
 		return null;
 	}
 
@@ -900,10 +945,23 @@ public final class AntiEsp {
 			maxX = Math.max(maxX, other.getX() + 1);
 			maxZ = Math.max(maxZ, other.getZ() + 1);
 		}
+		// Solid on every side: nobody can see it, from anywhere (x-ray shouldn't find stashes in the walls next to you either).
+		if (!exposed(occ, pos) && (other == null || !exposed(occ, other))) return false;
 		double d = LineOfSight.distanceToBox(o.eyeX(), o.eyeY(), o.eyeZ(), minX, minY, minZ, maxX, maxY, maxZ);
-		// Close by, it's shown unless it's completely buried (x-ray shouldn't find stashes in the walls next to you).
-		if (d <= config.blockAlwaysVisibleDistance && (exposed(occ, pos) || (other != null && exposed(occ, other)))) return true;
-		return LineOfSight.canSeeBlockBox(o, occ, minX, minY, minZ, maxX, maxY, maxZ, 2, d <= 32 ? o.count : o.main);
+		if (d <= config.blockAlwaysVisibleDistance) return true;
+		if (LineOfSight.canSeeBlockBox(o, occ, minX, minY, minZ, maxX, maxY, maxZ, 2, d <= 32 ? o.count : o.main)) return true;
+		return state.getBlock() instanceof net.minecraft.world.level.block.BeaconBlock && beamInSight(o, occ, pos);
+	}
+
+	/** A beacon that's on has a beam you can see from far away, also when the beacon itself is behind something. */
+	private static boolean beamInSight(LineOfSight.Origins o, WorldOccluder occ, BlockPos pos) {
+		LevelChunk c = occ.chunk(pos.getX() >> 4, pos.getZ() >> 4);
+		if (c == null || !(c.getBlockEntity(pos, LevelChunk.EntityCreationType.CHECK) instanceof net.minecraft.world.level.block.entity.BeaconBlockEntity b) || b.getBeamSections().isEmpty()) return false;
+		int x = pos.getX(), y = pos.getY(), z = pos.getZ();
+		for (int up = 4; up <= 64; up *= 2) {
+			if (LineOfSight.canSeeBlockBox(o, occ, x, y + up, z, x + 1, y + up + 3, z + 1, 2, o.main)) return true;
+		}
+		return false;
 	}
 
 	/** True when at least one side of the block touches something you can see through. */
@@ -1052,6 +1110,16 @@ public final class AntiEsp {
 		if (canSeeBlock(viewer, v, occ, pos, real)) return real;
 		v.addBlock(pos.asLong(), ChunkPos.asLong(pos), tick + blockInterval(viewer, pos));
 		return fakeFor(occ, pos, real);
+	}
+
+	/** A block was dug open: a hidden block right behind it is looked at this same tick, so it doesn't change in front of them. */
+	public static void opened(ServerPlayer viewer, BlockPos pos, BlockState now) {
+		ViewerState v = view(viewer);
+		if (v.hiddenBlocks.isEmpty() || !CaveMap.seeThrough(now)) return;
+		for (Direction d : Direction.values()) {
+			ViewerState.Hidden h = v.hiddenBlocks.get(BlockPos.asLong(pos.getX() + d.getStepX(), pos.getY() + d.getStepY(), pos.getZ() + d.getStepZ()));
+			if (h != null && h.nextCheck > tick) v.addBlock(h.pos, h.chunk, tick);
+		}
 	}
 
 	/** Called for block updates. Returns the state to send instead, or null to send the real one. */

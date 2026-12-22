@@ -9,6 +9,7 @@ import net.minecraft.network.protocol.game.ClientboundLevelChunkPacketData;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.levelgen.Heightmap;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 
@@ -25,5 +26,12 @@ abstract class ChunkPacketDataMixin {
 			at = @At(value = "INVOKE", target = "Lnet/minecraft/world/level/chunk/LevelChunk;getBlockEntities()Ljava/util/Map;"))
 	private Map<BlockPos, BlockEntity> wardenworks$blockEntities(LevelChunk chunk, Operation<Map<BlockPos, BlockEntity>> original) {
 		return ChunkMask.blockEntities(chunk, original.call(chunk));
+	}
+
+	@WrapOperation(method = "<init>(Lnet/minecraft/world/level/chunk/LevelChunk;)V",
+			at = @At(value = "INVOKE", target = "Lnet/minecraft/world/level/chunk/LevelChunk;getHeightmaps()Ljava/util/Collection;"))
+	private java.util.Collection<Map.Entry<Heightmap.Types, Heightmap>> wardenworks$heightmaps(LevelChunk chunk,
+			Operation<java.util.Collection<Map.Entry<Heightmap.Types, Heightmap>>> original) {
+		return ChunkMask.heightmaps(chunk, original.call(chunk));
 	}
 }

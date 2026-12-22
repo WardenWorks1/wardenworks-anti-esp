@@ -82,6 +82,10 @@ public final class BlockTable {
 				int oz = c.getType() == org.bukkit.block.data.type.Chest.Type.LEFT ? dx : -dx;
 				other[id] = (byte) ((ox + 1) * 3 + (oz + 1));
 			}
+			if (bd instanceof org.bukkit.block.data.type.Bed bed) {
+				int to = bed.getPart() == org.bukkit.block.data.type.Bed.Part.FOOT ? 1 : -1;
+				other[id] = (byte) ((bed.getFacing().getModX() * to + 1) * 3 + (bed.getFacing().getModZ() * to + 1));
+			}
 			ID_CACHE.putIfAbsent(bd, id);
 			boolean s;
 			Boolean r = probe == null ? null : probe.test(bd);
@@ -140,11 +144,19 @@ public final class BlockTable {
 		return id >= 0 && id < a.length ? a[id] : null;
 	}
 
-	/** Other half of a double chest: dx in [0], dz in [1]. Null for anything else. */
+	/** Other half of a double chest or a bed: dx in [0], dz in [1]. Null for anything else. */
 	public static int @org.jetbrains.annotations.Nullable [] chestOther(int id) {
 		byte[] a = chestOther;
 		if (id < 0 || id >= a.length || a[id] < 0) return null;
 		return new int[] {a[id] / 3 - 1, a[id] % 3 - 1};
+	}
+
+	/** Does this block count for a height map (the surface one, or one of those about what stops you)? */
+	public static boolean counts(int id, boolean surface, boolean leaves) {
+		Material m = material(id);
+		if (m == null || m.isAir()) return false;
+		if (surface) return true;
+		return (m.isSolid() || m == Material.LAVA || m == Material.WATER || wet(id)) && (leaves || !org.bukkit.Tag.LEAVES.isTagged(m));
 	}
 
 	/** Water source or a waterlogged block (hidden ones are sent as water). */

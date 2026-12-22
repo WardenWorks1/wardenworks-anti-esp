@@ -451,9 +451,10 @@ public final class Caves {
 		CaveSight.newTick();
 		if (MAPS.isEmpty()) return;
 		for (CaveMap m : MAPS.values()) {
+			m.laterTick();
 			if (m.dirty.isEmpty() && m.flips.isEmpty()) continue;
 			List<ServerPlayer> here = playersIn(m, players);
-			int budget = 48;
+			int budget = m.bySpace ? 12 : 48;
 			while (!m.dirty.isEmpty() && budget-- > 0) {
 				long key = m.dirty.firstLong();
 				boolean used = false;

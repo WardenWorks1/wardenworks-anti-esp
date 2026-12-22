@@ -33,7 +33,11 @@ public final class Viewer {
 	static final Object RESET = new Object();
 
 	/** The network thread saw a hideable entity it has no answer for: decide, and resend it if it's in sight. */
-	record Request(int id, @Nullable UUID uuid, boolean shown, @Nullable Queue<Object> held) {
+	record Request(int id, @Nullable UUID uuid, boolean shown, @Nullable Queue<Object> held, com.github.retrooper.packetevents.util.@Nullable Vector3d at) {
+	}
+
+	/** Something blew up here: the packet it came in, and the sound it makes. */
+	record Explosion(com.github.retrooper.packetevents.util.Vector3d at, com.github.retrooper.packetevents.protocol.sound.@Nullable Sound sound, Object packet) {
 	}
 
 	/** Particles from this spot, as the packet they came in. */
@@ -128,6 +132,9 @@ public final class Viewer {
 		double lastX, lastY, lastZ;
 		long lastTick;
 		boolean hasLast;
+		/** A dropped item: last asked if it's in the air they're in, from where to where, and the answer. */
+		long airAt = Long.MIN_VALUE / 2, airFrom, airTo;
+		boolean airYes;
 
 		Pair(int id) {
 			this.id = id;

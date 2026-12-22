@@ -25,6 +25,9 @@ public final class ViewerState {
 		long checkedAt = Long.MIN_VALUE / 2;
 		boolean lastResult;
 		int looks, lastFine;
+		/** A dropped item: last asked if it's in the air they're in, from where to where, and the answer. */
+		long airAt = Long.MIN_VALUE / 2, airFrom, airTo;
+		boolean airYes;
 
 		Pair(net.minecraft.world.entity.Entity of) {
 			this.of = of;

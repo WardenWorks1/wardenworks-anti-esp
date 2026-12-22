@@ -34,6 +34,7 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.item.enchantment.Enchantments;
 import net.minecraft.world.item.enchantment.ItemEnchantments;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
@@ -244,6 +245,7 @@ public final class SelfTest {
 						case "lavaLake" -> lavaLake();
 						case "teammates" -> teammates();
 						case "groups" -> groups();
+						case "leaks" -> leaks();
 						case "farLook" -> farLook();
 						case "upkeep" -> upkeep();
 						case "play" -> play();
@@ -521,6 +523,7 @@ public final class SelfTest {
 			lavaLake();
 			teammates();
 			groups();
+			leaks();
 			farLook();
 			upkeep();
 			play();
@@ -2239,8 +2242,8 @@ public final class SelfTest {
 		}
 
 		/**
-		 * Teammates by playing together: a spy boxed in stone, a friend 8 blocks outside. Not shown at first; shown through
-		 * the walls once they've been near each other long enough; hidden again past teammateDistance, and when one hurts
+		 * Teammates by playing together: a spy boxed in stone, a friend 8 blocks outside. Not shown, however long that takes;
+		 * shown through the walls once they've been near each other in plain sight long enough; hidden again past teammateDistance, and when one hurts
 		 * the other. A stranger who just arrived stays hidden.
 		 */
 		void teammates() {
@@ -2258,10 +2261,20 @@ public final class SelfTest {
 				s[0] = spy("Boxed", base.offset(5, 1, 5), -90);
 				s[1] = spy("Friend", base.offset(13, 1, 5), 90);
 			});
-			sleep(40);
-			then(() -> check("Teammates: someone outside your box isn't shown before you've played together", !s[0].known.contains(id(s[1])), ""));
-			waitFor("Teammates: after a while together, your friend outside the box is shown through the walls", 0, 160,
-					() -> s[0].known.contains(id(s[1])) && s[1].known.contains(id(s[0])));
+			sleep(200);
+			then(() -> {
+				check("Teammates: someone waiting outside your box isn't shown, however long they wait", !s[0].known.contains(id(s[1]))
+						&& !dev.wardenworks.antiesp.core.Teammates.mates(s[0].player, s[1].player), "");
+				quickFill(base.offset(3, 0, 3), base.offset(7, 4, 7), Blocks.AIR.defaultBlockState());
+				place(s[0], base.offset(5, 1, 5), -90);
+			});
+			waitFor("Teammates: a while together in plain sight makes you teammates", 60, 180, () -> dev.wardenworks.antiesp.core.Teammates.mates(s[0].player, s[1].player));
+			then(() -> {
+				quickFill(base.offset(3, 0, 3), base.offset(7, 4, 7), Blocks.STONE.defaultBlockState());
+				quickFill(base.offset(5, 1, 5), base.offset(5, 2, 5), Blocks.AIR.defaultBlockState());
+			});
+			sleep(60);
+			then(() -> check("Teammates: after that your friend outside the box is shown through the walls", s[0].known.contains(id(s[1])) && s[1].known.contains(id(s[0])), ""));
 			then(() -> {
 				s[2] = spy("Stranger", base.offset(5, 1, 13), 180);
 				place(s[1], base.offset(30, 1, 5), 90);
@@ -2302,6 +2315,168 @@ public final class SelfTest {
 			}
 		}
 
+		/** What the client was told is the highest block of this column, or null when it doesn't have the chunk. */
+		private Integer clientHeight(Spy s, BlockPos p) {
+			Integer h = null;
+			for (Spy.Seen x : s.all) {
+				if (!(x.packet() instanceof net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket c) || c.getX() != p.getX() >> 4 || c.getZ() != p.getZ() >> 4) continue;
+				long[] raw = c.getChunkData().getHeightmaps().get(net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE);
+				h = new net.minecraft.util.SimpleBitStorage(net.minecraft.util.Mth.ceillog2(level.getHeight() + 1), 256, raw.clone()).get((p.getZ() & 15) << 4 | p.getX() & 15);
+			}
+			return h;
+		}
+
+		/**
+		 * What else an ESP could go by: a scoreboard team that's only a rank, things that aren't players or mobs, blocks on
+		 * the surface, height maps, explosions, locator bar directions, and rooms in the Nether and the End.
+		 */
+		void leaks() {
+			BlockPos base = at(400, 0, 1120);
+			Spy[] s = new Spy[3];
+			Entity[] e = new Entity[6];
+			Block[] kinds = {Blocks.OAK_SIGN, Blocks.BEACON, Blocks.ENCHANTING_TABLE, Blocks.LECTERN, Blocks.BEEHIVE, Blocks.DECORATED_POT, Blocks.PLAYER_HEAD};
+			then(() -> {
+				for (int cx = (base.getX() - 16) >> 4; cx <= (base.getX() + 64) >> 4; cx++) {
+					for (int cz = (base.getZ() - 16) >> 4; cz <= (base.getZ() + 32) >> 4; cz++) level.getChunk(cx, cz);
+				}
+				quickFill(base, base.offset(60, 12, 16), Blocks.AIR.defaultBlockState());
+				quickFill(base.offset(10, 0, 0), base.offset(10, 10, 16), Blocks.STONE.defaultBlockState()); // a wall
+				for (int i = 0; i < kinds.length; i++) level.setBlock(base.offset(20, 0, 2 + 2 * i), kinds[i].defaultBlockState(), Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE);
+				s[0] = spy("Leaker", base.offset(2, 0, 8), -90);
+				s[1] = spy("Ranked", base.offset(24, 0, 8), 90);
+				var board = server.getScoreboard();
+				var team = board.addPlayerTeam("leaks");
+				board.addPlayerToTeam("Leaker", team);
+				board.addPlayerToTeam("Ranked", team);
+				double x = base.getX() + 24.5, y = base.getY(), z = base.getZ() + 0.5;
+				e[0] = new net.minecraft.world.entity.item.ItemEntity(level, x, y, z + 5, new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.DIAMOND), 0, 0, 0);
+				((net.minecraft.world.entity.item.ItemEntity) e[0]).setNeverPickUp();
+				e[1] = new net.minecraft.world.entity.projectile.arrow.Arrow(EntityType.ARROW, level);
+				e[2] = new net.minecraft.world.entity.boss.enderdragon.EndCrystal(level, x + 4, y, z + 7);
+				((net.minecraft.world.entity.boss.enderdragon.EndCrystal) e[2]).setShowBottom(false);
+				e[3] = new net.minecraft.world.entity.ExperienceOrb(level, x + 12, y, z + 11, 3);
+				e[4] = new net.minecraft.world.entity.projectile.arrow.Arrow(EntityType.ARROW, level);
+				((net.minecraft.world.entity.projectile.Projectile) e[4]).setOwner(s[0].player);
+				for (int i = 1; i < 5; i += 3) {
+					e[i].setPos(x + 2, y + 1, z + 9 + i);
+					e[i].setNoGravity(true);
+				}
+				for (int i = 0; i < 5; i++) level.addFreshEntity(e[i]);
+			});
+			sleep(40);
+			then(() -> {
+				check("Leaks: someone with the same rank (a scoreboard team with friendly fire on) isn't shown through walls", !s[0].known.contains(id(s[1])) && s[0].mentionsOf(id(s[1])).isEmpty(), "");
+				check("Leaks: a drop, an arrow, a crystal and experience behind the wall aren't sent",
+						!s[0].known.contains(e[0].getId()) && !s[0].known.contains(e[1].getId()) && !s[0].known.contains(e[2].getId()) && !s[0].known.contains(e[3].getId()),
+						s[0].known.contains(e[0].getId()) + " " + s[0].known.contains(e[1].getId()) + " " + s[0].known.contains(e[2].getId()) + " " + s[0].known.contains(e[3].getId()));
+				check("Leaks: ...but your own arrow is", s[0].known.contains(e[4].getId()), "");
+				List<String> bad = new ArrayList<>();
+				for (int i = 0; i < kinds.length; i++) {
+					BlockPos p = base.offset(20, 0, 2 + 2 * i);
+					if (s[0].clientBlock(p) == null || s[0].clientBlock(p).is(kinds[i]) || s[0].clientHasBlockEntity(p)) bad.add(p.toShortString() + " " + s[0].clientBlock(p));
+				}
+				check("Leaks: signs, beacons, tables, hives, pots and heads behind the wall aren't sent", bad.isEmpty(), bad.toString());
+				Integer h = clientHeight(s[0], base.offset(20, 0, 4)), next = clientHeight(s[0], base.offset(21, 0, 4));
+				check("Leaks: the height map doesn't show them either", h != null && h.equals(next), "column with the beacon " + h + ", next to it " + next);
+				s[0].clearLog();
+				level.explode(null, base.getX() + 40.5, base.getY() + 1, base.getZ() + 8.5, 0.5F, Level.ExplosionInteraction.NONE);
+				check("Leaks: an explosion behind the wall is heard, not sent", got(s[0], x -> x instanceof net.minecraft.network.protocol.game.ClientboundExplodePacket) == 0
+						&& got(s[0], x -> x instanceof ClientboundSoundPacket q && q.getSource() == SoundSource.BLOCKS) == 1, "");
+				s[0].clearLog();
+				place(s[0], base.offset(2, 0, 4), -90);
+			});
+			sleep(10);
+			then(() -> {
+				// Two directions from different spots mustn't cross right at them.
+				double wrong = 9;
+				int n = 0;
+				for (Spy.Seen x : s[0].all) {
+					if (!(x.packet() instanceof ClientboundTrackedWaypointPacket wp) || !wp.waypoint().getClass().getSimpleName().contains("Azimuth")) continue;
+					try {
+						java.lang.reflect.Field f = wp.waypoint().getClass().getDeclaredField("angle");
+						f.setAccessible(true);
+						Vec3 to = s[1].player.position().subtract(s[0].player.position());
+						double d = Math.abs(f.getFloat(wp.waypoint()) - Math.atan2(-to.x, to.z));
+						wrong = Math.min(wrong, Math.min(d, 2 * Math.PI - d));
+						n++;
+					} catch (ReflectiveOperationException ex) {
+						throw new RuntimeException(ex);
+					}
+				}
+				if (n == 0) note("Leaks: no locator bar directions were sent, skipped");
+				else check("Leaks: the locator bar direction of someone hidden isn't exact", wrong > 0.02, n + " directions, the closest was off by " + fmt(wrong, 0, 0));
+			});
+			then(() -> quickFill(base.offset(10, 0, 0), base.offset(10, 10, 16), Blocks.AIR.defaultBlockState()));
+			waitFor("Leaks: wall gone, everything behind it shows", 0, 12, () -> {
+				for (int i = 0; i < 5; i++) if (!s[0].known.contains(e[i].getId())) return false;
+				for (int i = 0; i < kinds.length; i++) if (!s[0].clientBlock(base.offset(20, 0, 2 + 2 * i)).is(kinds[i])) return false;
+				return s[0].known.contains(id(s[1]));
+			});
+			then(() -> {
+				List<String> late = new ArrayList<>();
+				for (int i = 0; i < 5; i++) if (!s[0].known.contains(e[i].getId())) late.add(e[i] + " removed " + e[i].isRemoved());
+				for (int i = 0; i < kinds.length; i++) if (!s[0].clientBlock(base.offset(20, 0, 2 + 2 * i)).is(kinds[i])) late.add(kinds[i] + " is " + s[0].clientBlock(base.offset(20, 0, 2 + 2 * i)));
+				if (!s[0].known.contains(id(s[1]))) late.add("player");
+				if (!late.isEmpty()) note("Leaks: still missing " + late);
+			});
+			then(() -> {
+				s[0].clearLog();
+				level.explode(null, base.getX() + 40.5, base.getY() + 1, base.getZ() + 8.5, 0.5F, Level.ExplosionInteraction.NONE);
+				check("Leaks: an explosion in sight is sent", got(s[0], x -> x instanceof net.minecraft.network.protocol.game.ClientboundExplodePacket) == 1, "");
+				quickFill(base.offset(10, 0, 0), base.offset(10, 10, 16), Blocks.STONE.defaultBlockState());
+			});
+			waitFor("Leaks: wall back, they're hidden again", 0, 60, () -> !s[0].known.contains(id(s[1])) && !s[0].known.contains(e[0].getId()) && !s[0].known.contains(e[2].getId()));
+			then(() -> server.getScoreboard().getPlayerTeam("leaks").setAllowFriendlyFire(false));
+			waitFor("Leaks: a team that can't hurt each other is shown through walls", 0, 20, () -> s[0].known.contains(id(s[1])));
+			then(() -> {
+				server.getScoreboard().removePlayerTeam(server.getScoreboard().getPlayerTeam("leaks"));
+				for (int i = 0; i < 5; i++) e[i].discard();
+				for (int i = 0; i < 2; i++) {
+					s[i].leave();
+					spies.remove(s[i]);
+				}
+				s[2] = spy("Traveler", base.offset(2, 0, 8), -90);
+			});
+			sleep(20);
+			netherOrEnd(s, Level.NETHER, Blocks.NETHERRACK, "Nether");
+			netherOrEnd(s, Level.END, Blocks.END_STONE, "End");
+			then(() -> {
+				s[2].leave();
+				spies.remove(s[2]);
+			});
+		}
+
+		/** A small room with a spy in it, and a base 25 blocks away, both sealed in the ground. */
+		void netherOrEnd(Spy[] s, net.minecraft.resources.ResourceKey<Level> where, Block ground, String name) {
+			then(() -> {
+				ServerLevel w = server.getLevel(where);
+				for (int cx = -1; cx <= 3; cx++) for (int cz = -1; cz <= 1; cz++) w.getChunk(cx, cz);
+				BlockPos.betweenClosed(-6, 52, -8, 42, 76, 16).forEach(p -> w.setBlock(p, ground.defaultBlockState(), Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE));
+				BlockPos.betweenClosed(2, 61, 2, 6, 64, 6).forEach(p -> w.setBlock(p, Blocks.AIR.defaultBlockState(), Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE));
+				BlockPos.betweenClosed(29, 61, 2, 33, 64, 6).forEach(p -> w.setBlock(p, Blocks.AIR.defaultBlockState(), Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE));
+				w.setBlock(new BlockPos(30, 61, 3), Blocks.CRAFTING_TABLE.defaultBlockState(), Block.UPDATE_CLIENTS);
+				w.setBlock(new BlockPos(31, 61, 3), Blocks.CHEST.defaultBlockState(), Block.UPDATE_CLIENTS);
+				w.setBlock(new BlockPos(32, 61, 5), Blocks.DIAMOND_BLOCK.defaultBlockState(), Block.UPDATE_CLIENTS);
+				w.setBlock(new BlockPos(11, 62, 4), Blocks.ANCIENT_DEBRIS.defaultBlockState(), Block.UPDATE_CLIENTS);
+				s[2].clientChunks.clear();
+				s[2].player.teleportTo(w, 4.5, 61, 4.5, java.util.Set.of(), -90, 0, false);
+			});
+			waitFor(name + " (setup): the chunks are there", 0, 400, () -> s[2].clientBlock(new BlockPos(4, 61, 4)) != null && s[2].clientBlock(new BlockPos(31, 61, 3)) != null);
+			sleep(25);
+			then(() -> {
+				ServerLevel w = server.getLevel(where);
+				int shown = 0, wrong = 0;
+				for (BlockPos p : BlockPos.betweenClosed(28, 60, 1, 34, 65, 7)) if (!s[2].clientBlock(p).is(ground)) shown++;
+				for (BlockPos p : BlockPos.betweenClosed(1, 60, 1, 7, 65, 7)) if (s[2].clientBlock(p) != w.getBlockState(p)) wrong++;
+				check(name + ": a base in the ground isn't sent", shown == 0, shown + " blocks of it sent");
+				check(name + ": neither is ancient debris in the ground", s[2].clientBlock(new BlockPos(11, 62, 4)).is(ground), "" + s[2].clientBlock(new BlockPos(11, 62, 4)));
+				check(name + ": the room you're in is real", wrong == 0, wrong + " blocks wrong");
+				// Dig over to it: from the wall on, it's there.
+				BlockPos.betweenClosed(7, 61, 4, 28, 62, 4).forEach(p -> w.setBlock(p, Blocks.AIR.defaultBlockState(), Block.UPDATE_ALL));
+			});
+			waitFor(name + ": a tunnel dug to it, the end of the room in sight shows", 0, 30, () -> s[2].clientBlock(new BlockPos(30, 62, 4)).isAir() && s[2].clientBlock(new BlockPos(20, 62, 4)).isAir());
+		}
+
 		/** Things that change under a player: riders, dying, cracks, blocks swapped out of sight, the config. */
 		void upkeep() {
 			BlockPos base = at(400, 0, 880);
@@ -2321,6 +2496,7 @@ public final class SelfTest {
 				s[1] = spy("Rider", base.offset(20, 0, 7), 90);
 				var board = server.getScoreboard();
 				var team = board.addPlayerTeam("upkeep");
+				team.setAllowFriendlyFire(false);
 				board.addPlayerToTeam("Watcher", team);
 				board.addPlayerToTeam("Rider", team);
 				e[0] = EntityType.OAK_BOAT.create(level, EntitySpawnReason.COMMAND);

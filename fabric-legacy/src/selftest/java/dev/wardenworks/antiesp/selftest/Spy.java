@@ -284,6 +284,10 @@ final class Spy {
 		if (keepAll) all.add(new Seen(tick, packet));
 		for (int id : EntityIds.of(packet)) mentions.computeIfAbsent(id, k -> new ArrayList<>()).add(new Seen(tick, packet));
 
+		// Experience orbs had their own packet until 1.21.5.
+		//#if MC < 1.21.5
+		if (packet instanceof net.minecraft.network.protocol.game.ClientboundAddExperienceOrbPacket p) known.add(p.getId());
+		//#endif
 		if (packet instanceof ClientboundAddEntityPacket p) {
 			known.add(p.getId());
 			if (!addTrace.containsKey(p.getId()) && player != null) {

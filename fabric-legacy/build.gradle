@@ -207,6 +207,8 @@ subprojects {
 				runDir "run-arena"
 				vmArg "-Xmx2G"
 				vmArg "-Dwardenworks.selftest=true"
+				// Just some parts: -Ponly=caves,lava (works for the prodArena tasks too)
+				vmArg "-Dwardenworks.selftest.only=${rootProject.findProperty('only') ?: ''}"
 				programArgs "--nogui"
 			}
 			realworld {
@@ -304,7 +306,7 @@ subprojects {
 				minecraftVersion = tv
 				loaderVersion = rootProject.loader_version
 				mods.from(tasks.named('remapJar').flatMap { it.archiveFile }, remapSelftestJar.flatMap { it.archiveFile }, api)
-				jvmArgs.addAll('-Xmx2G', '-Dwardenworks.selftest=true')
+				jvmArgs.addAll('-Xmx2G', '-Dwardenworks.selftest=true', "-Dwardenworks.selftest.only=${rootProject.findProperty('only') ?: ''}".toString())
 				if (mode == 'realworld') jvmArgs.add('-Dwardenworks.selftest.mode=realworld')
 				runDir = dir
 				doFirst {

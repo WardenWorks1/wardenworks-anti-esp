@@ -393,6 +393,7 @@ public final class Caves {
 	static void tick() {
 		CaveSight.get().newTick();
 		for (CaveMap m : AntiEsp.MAPS.values()) {
+			m.laterTick();
 			if (m.dirty.isEmpty() && m.flips.isEmpty()) continue;
 			if (!on(m)) {
 				m.dirty.clear();
@@ -401,7 +402,7 @@ public final class Caves {
 				continue;
 			}
 			List<Viewer> here = viewersIn(m);
-			int budget = 48;
+			int budget = m.bySpace ? 12 : 48;
 			while (!m.dirty.isEmpty() && budget-- > 0) {
 				long key = m.dirty.firstLong();
 				boolean used = false;

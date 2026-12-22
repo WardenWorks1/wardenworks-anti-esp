@@ -19,7 +19,17 @@ import java.util.logging.Logger;
 
 /** config/wardenworks-anti-esp.json. Comments are allowed. Missing settings get their default. */
 public final class Config {
-	public static final List<String> DEFAULT_BLOCKS = List.of(
+	/** Settings from before this get the newer defaults once (see fix). */
+	private static final int VERSION = 2;
+	/** Added in version 2: everything else people build with that has data of its own, and ancient debris. */
+	private static final List<String> BLOCKS_2 = List.of(
+			"minecraft:*_sign", "minecraft:*_bed", "minecraft:*_banner", "minecraft:*_shelf", "minecraft:*copper_chest",
+			"minecraft:beacon", "minecraft:conduit", "minecraft:enchanting_table", "minecraft:lectern", "minecraft:jukebox",
+			"minecraft:chiseled_bookshelf", "minecraft:decorated_pot", "minecraft:bell", "minecraft:beehive", "minecraft:bee_nest",
+			"minecraft:comparator", "minecraft:daylight_detector", "minecraft:*_skull", "minecraft:*_wall_head",
+			"minecraft:player_head", "minecraft:zombie_head", "minecraft:creeper_head", "minecraft:piglin_head", "minecraft:dragon_head",
+			"minecraft:suspicious_sand", "minecraft:suspicious_gravel", "minecraft:ancient_debris");
+	private static final List<String> BLOCKS_1 = List.of(
 			"minecraft:chest", "minecraft:trapped_chest", "minecraft:barrel", "minecraft:ender_chest",
 			"minecraft:shulker_box", "minecraft:white_shulker_box", "minecraft:orange_shulker_box",
 			"minecraft:magenta_shulker_box", "minecraft:light_blue_shulker_box", "minecraft:yellow_shulker_box",
@@ -30,6 +40,9 @@ public final class Config {
 			"minecraft:spawner", "minecraft:trial_spawner", "minecraft:vault",
 			"minecraft:hopper", "minecraft:dropper", "minecraft:dispenser", "minecraft:crafter",
 			"minecraft:furnace", "minecraft:blast_furnace", "minecraft:smoker", "minecraft:brewing_stand");
+	public static final List<String> DEFAULT_BLOCKS = java.util.stream.Stream.concat(BLOCKS_1.stream(), BLOCKS_2.stream()).toList();
+
+	private static final List<String> DEFAULT_CAVE_WORLDS = List.of("minecraft:overworld", "minecraft:the_nether", "minecraft:the_end");
 
 	public static final class Hide {
 		public boolean players = true;
@@ -38,7 +51,9 @@ public final class Config {
 		public boolean itemFrames = true;
 		public boolean minecarts = true;
 		public boolean boats = true;
-		public boolean droppedItems = false;
+		public boolean droppedItems = true;
+		public boolean projectiles = true;
+		public boolean other = true;
 	}
 
 	public boolean enabled = true;
@@ -46,7 +61,7 @@ public final class Config {
 	public boolean hideBlocks = true;
 	public List<String> hiddenBlocks = new ArrayList<>(DEFAULT_BLOCKS);
 	public boolean hideCaves = true;
-	public List<String> caveWorlds = new ArrayList<>(List.of("minecraft:overworld"));
+	public List<String> caveWorlds = new ArrayList<>(DEFAULT_CAVE_WORLDS);
 	public int caveOpenDepth = 8;
 	public int caveEntranceDistance = 16;
 	public int caveRevealDistance = 0;
@@ -77,6 +92,8 @@ public final class Config {
 	public boolean stats = true;
 	public String statsUrl = "";
 	public String statsServerId = "";
+	/** 0 = a file from before this was here. */
+	public int configVersion = 0;
 
 	private static final Gson GSON = new GsonBuilder().create();
 
@@ -111,11 +128,18 @@ public final class Config {
 		if (hide == null) hide = new Hide();
 		if (hiddenBlocks == null) hiddenBlocks = new ArrayList<>(DEFAULT_BLOCKS);
 		if (disabledWorlds == null) disabledWorlds = new ArrayList<>();
-		if (caveWorlds == null) caveWorlds = new ArrayList<>(List.of("minecraft:overworld"));
+		if (caveWorlds == null) caveWorlds = new ArrayList<>(DEFAULT_CAVE_WORLDS);
 		// A comma too many in a list reads as an empty entry.
 		hiddenBlocks.removeIf(Objects::isNull);
 		disabledWorlds.removeIf(Objects::isNull);
 		caveWorlds.removeIf(Objects::isNull);
+		if (configVersion < 2) {
+			// Older settings: dropped items weren't hidden and these blocks weren't on the list, so ESP still showed them.
+			hide.droppedItems = true;
+			if (!hiddenBlocks.isEmpty()) for (String b : BLOCKS_2) if (!hiddenBlocks.contains(b)) hiddenBlocks.add(b);
+		}
+		if (configVersion < 2 && caveWorlds.equals(List.of("minecraft:overworld"))) caveWorlds = new ArrayList<>(DEFAULT_CAVE_WORLDS);
+		configVersion = VERSION;
 		caveOpenDepth = (int) clamp(caveOpenDepth, 2, 12);
 		caveEntranceDistance = (int) clamp(caveEntranceDistance, 0, 48);
 		caveRevealDistance = (int) clamp(caveRevealDistance, 0, 8);
@@ -168,7 +192,8 @@ public final class Config {
 				  "enabled": %s,
 
 				  // What gets hidden while it's behind walls.
-				  // Projectiles, bosses, and display entities are never hidden.
+				  // projectiles: arrows, pearls, potions, fireworks. other: xp, TNT, falling blocks, end crystals, paintings, explosions.
+				  // Bosses and display entities are never hidden.
 				  "hide": {
 				    "players": %s,
 				    "mobs": %s,
@@ -176,19 +201,22 @@ public final class Config {
 				    "itemFrames": %s,
 				    "minecarts": %s,
 				    "boats": %s,
-				    "droppedItems": %s
+				    "droppedItems": %s,
+				    "projectiles": %s,
+				    "other": %s
 				  },
 
 				  // Hide chests, barrels, spawners and the other blocks below until a player can see them.
 				  // Hidden blocks are sent as the block around them (or air), so chest ESP and x-ray show nothing.
+				  // * stands for anything: "minecraft:*_sign" is every sign.
 				  "hideBlocks": %s,
 				  "hiddenBlocks": %s,
 
 				  // Anti-freecam / anti-x-ray: caves, tunnels, ores and bases a player can't see are sent as solid
 				  // stone (deepslate below y=0). Only blocks with a clear line from your eye are sent for real.
 				  "hideCaves": %s,
-				  // Worlds where caves are hidden (namespaced keys, or plain world names). The Nether is left out because
-				  // it's all under a roof.
+				  // Worlds where caves are hidden (namespaced keys, or plain world names). In the Nether and the End big open
+				  // spaces are always sent. What gets hidden there: tunnels, rooms and everything inside the ground.
 				  "caveWorlds": %s,
 				  // Air this many blocks from the open sky counts as open (cave mouths, overhangs, under trees).
 				  "caveOpenDepth": %d,
@@ -215,10 +243,12 @@ public final class Config {
 				  // Stops things from popping in and out at corners.
 				  "hideDelayTicks": %d,
 
-				  // Always show teammates and pets to each other.
+				  // Always show teammates and pets to each other. A scoreboard team only counts when friendly fire is off for it:
+				  // rank plugins put everyone with the same rank in one team, and those aren't teammates.
 				  "showTeammates": %s,
-				  // Players who spend this many minutes near each other without hurting each other count as teammates
-				  // too, and see each other through walls when they're this close (in blocks). 0 turns it off.
+				  // Players who spend this many minutes near each other, in plain sight, without hurting each other count as
+				  // teammates too, and see each other through walls when they're this close (in blocks). It wears off 15 minutes
+				  // after they last saw each other. 0 turns it off.
 				  "teammateMinutes": %s,
 				  "teammateDistance": %s,
 				  // Players this close (in blocks) stay in sight round corners and over walls, name tag and all, as long as
@@ -245,7 +275,7 @@ public final class Config {
 				  // this many blocks wide. You still hear them, but sound ESP can't find the exact spot.
 				  "fuzzSounds": %s,
 				  "soundGrid": %d,
-				  // Locator bar: hidden players only show their direction, never their exact position.
+				  // Locator bar: hidden players only show their rough direction, never their exact position.
 				  "protectLocatorBar": %s,
 
 				  // Most time (in ms) the mod may use each tick. If it runs out, it carries on next tick.
@@ -260,14 +290,17 @@ public final class Config {
 				  // Kept so the config matches the Fabric mod. The plugin doesn't send any stats yet.
 				  "stats": %s,
 				  "statsUrl": %s,
-				  "statsServerId": %s
+				  "statsServerId": %s,
+
+				  // Leave this one alone. It tells newer versions which settings they still have to add.
+				  "configVersion": %d
 				}
 				""".formatted(enabled, hide.players, hide.mobs, hide.armorStands, hide.itemFrames, hide.minecarts,
-				hide.boats, hide.droppedItems, hideBlocks, list(hiddenBlocks, "  "), hideCaves, list(caveWorlds, "  "),
+				hide.boats, hide.droppedItems, hide.projectiles, hide.other, hideBlocks, list(hiddenBlocks, "  "), hideCaves, list(caveWorlds, "  "),
 				caveOpenDepth, caveEntranceDistance, caveRevealDistance, caveSightMargin, caveRevealGroup, caveFloodRadius, caveFloodMaxBlocks, num(alwaysVisibleDistance),
 				num(blockAlwaysVisibleDistance), hideDelayTicks, showTeammates, num(teammateMinutes), num(teammateDistance), num(sameAirDistance), showGlowing, combatShowTicks,
 				thirdPersonCameras, predictMovement, num(entityPadding), spoofHealth, stripEquipment, fuzzSounds,
 				soundGrid, protectLocatorBar, num(tickBudgetMs), list(disabledWorlds, "  "), GSON.toJson(bypassPermission),
-				stats, GSON.toJson(statsUrl), GSON.toJson(statsServerId));
+				stats, GSON.toJson(statsUrl), GSON.toJson(statsServerId), configVersion);
 	}
 }

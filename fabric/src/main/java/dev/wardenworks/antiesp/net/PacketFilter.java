@@ -22,6 +22,7 @@ import net.minecraft.network.protocol.game.ClientboundBlockEntityDataPacket;
 import net.minecraft.network.protocol.game.ClientboundBlockEventPacket;
 import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket;
 import net.minecraft.network.protocol.game.ClientboundBundlePacket;
+import net.minecraft.network.protocol.game.ClientboundExplodePacket;
 import net.minecraft.network.protocol.game.ClientboundForgetLevelChunkPacket;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
 import net.minecraft.network.protocol.game.ClientboundLevelEventPacket;
@@ -50,6 +51,7 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.enchantment.ItemEnchantments;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.Vec3;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -144,6 +146,7 @@ public final class PacketFilter {
 		if (packet instanceof ClientboundBlockEventPacket p) return hiddenBlock(viewer, p.getPos()) ? null : packet;
 		if (packet instanceof ClientboundLevelEventPacket p) return !p.isGlobalEvent() && hiddenBlock(viewer, p.getPos()) ? breakSound(viewer, p) : packet;
 		if (packet instanceof ClientboundTakeItemEntityPacket p) return pickup(viewer, p);
+		if (packet instanceof ClientboundExplodePacket p) return explosion(viewer, p);
 		if (packet instanceof ClientboundSoundEntityPacket p) return entitySound(viewer, p);
 		if (packet instanceof ClientboundLevelParticlesPacket p) {
 			return Caves.covered(viewer, BlockPos.containing(p.getX(), p.getY(), p.getZ())) || atHiddenPlayer(viewer, p.getX(), p.getY(), p.getZ()) ? null : packet;
@@ -178,6 +181,7 @@ public final class PacketFilter {
 	// ---------------------------------------------------------------- blocks
 
 	private static @Nullable Object blockUpdate(ServerPlayer viewer, ClientboundBlockUpdatePacket p) {
+		AntiEsp.opened(viewer, p.getPos(), p.getBlockState());
 		if (Caves.withhold(viewer, p.getPos())) return null; // the player has fill there (or can't see it) and keeps it
 		BlockState fake = AntiEsp.blockUpdate(viewer, p.getPos(), p.getBlockState());
 		return fake == null ? p : new ClientboundBlockUpdatePacket(p.getPos(), fake);
@@ -190,6 +194,7 @@ public final class PacketFilter {
 		boolean[] touched = {false};
 		p.runUpdates((pos, state) -> {
 			count[0]++;
+			AntiEsp.opened(viewer, pos, state);
 			if (!touched[0] && (Rules.hideableBlock(state) || v.isBlockHidden(pos) || Caves.withhold(viewer, pos))) touched[0] = true;
 		});
 		if (!touched[0]) return p;
@@ -243,6 +248,15 @@ public final class PacketFilter {
 			z = Math.floor(z / g) * g + g / 2;
 		}
 		return new ClientboundSoundPacket(sound, source, x, y, z, volume, pitch, seed);
+	}
+
+	/** Explosions tell exactly where they are. One that pushes them (or is in sight) goes out as it is, others are only heard. */
+	private static Object explosion(ServerPlayer viewer, ClientboundExplodePacket p) {
+		Vec3 at = p.center(), push = p.playerKnockback().orElse(Vec3.ZERO);
+		Holder<SoundEvent> sound = p.explosionSound();
+		if (push.lengthSqr() > 1e-6 || AntiEsp.explosionSeen(viewer, at.x, at.y, at.z)) return p;
+		net.minecraft.util.RandomSource r = viewer.getRandom();
+		return soundAt(sound, SoundSource.BLOCKS, at.x, at.y, at.z, 4.0F, (1.0F + (r.nextFloat() - r.nextFloat()) * 0.2F) * 0.7F, r.nextLong()); // as the game plays it
 	}
 
 	/** Goat horns and riptide are tied to the player: a client that doesn't have that player plays nothing. */

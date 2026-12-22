@@ -6,13 +6,13 @@ import java.util.Map;
 import java.util.UUID;
 
 /**
- * Who plays together. Players who've spent teammateMinutes near each other (within TOGETHER blocks, added up) without
- * hurting each other count as teammates, the same as players on one scoreboard team. Teammates see each other through
+ * Who plays together. Players who've spent teammateMinutes near each other (within TOGETHER blocks and in plain sight of
+ * each other, added up) without hurting each other count as teammates. Teammates see each other through
  * walls up to teammateDistance blocks: boxing yourself in doesn't make your friend's name tag vanish.
  *
- * Hurting each other (a hit, an arrow) ends it, and time together doesn't count again for COOLDOWN. Someone who
- * follows you around for minutes without attacking gets the same, but only that close, and you saw them all along.
- * Kept until the server stops (by UUID: leaving and coming back keeps it). Called with AntiEsp.LOCK held.
+ * Hurting each other (a hit, an arrow) ends it, and time together doesn't count again for COOLDOWN. Lurking behind a
+ * wall doesn't count, and it wears off KEEP after they last saw each other: standing next to someone at spawn once
+ * isn't worth much. By UUID: leaving and coming back keeps it. Called with AntiEsp.LOCK held.
  */
 public final class Teammates {
 	/** Close enough to count as playing together, in blocks. */
@@ -23,6 +23,9 @@ public final class Teammates {
 	static final int EVERY = 20;
 	/** Pairs that aren't teammates are forgotten after this long without being near each other (ticks). */
 	private static final int FORGET = 30 * 60 * 20;
+
+	/** Teammates stay that this long after they last saw each other (ticks). */
+	static final int KEEP = 15 * 60 * 20;
 
 	private static final class Bond {
 		int ticks;
@@ -48,16 +51,34 @@ public final class Teammates {
 		int n = viewers.size();
 		for (int i = 0; i < n; i++) {
 			Viewer a = viewers.get(i);
-			if (a.eyeWorld == null) continue;
+			if (a.eyeWorld == null || !counts(a)) continue;
+			CaveMap occ = AntiEsp.MAPS.get(a.eyeWorld);
+			if (occ == null) continue;
 			for (int j = i + 1; j < n; j++) {
 				Viewer b = viewers.get(j);
-				if (!a.eyeWorld.equals(b.eyeWorld) || dist2(a, b) > TOGETHER * TOGETHER) continue;
+				if (!a.eyeWorld.equals(b.eyeWorld) || dist2(a, b) > TOGETHER * TOGETHER || !counts(b) || !inSight(occ, a, b)) continue;
 				Bond bond = BONDS.computeIfAbsent(Key.of(a.uuid, b.uuid), x -> new Bond());
+				if (now - bond.last > (bond.mates ? KEEP : FORGET)) {
+					bond.mates = false;
+					bond.ticks = 0;
+				}
 				bond.last = now;
 				if (!bond.mates && now >= bond.blockedUntil && (bond.ticks += EVERY) >= need) bond.mates = true;
 			}
 		}
-		if (now % (EVERY * 300) == 0) BONDS.values().removeIf(b -> !b.mates && now - b.last > FORGET);
+		if (now % (EVERY * 300) == 0) BONDS.values().removeIf(b -> now - b.last > FORGET);
+	}
+
+	/** Spectators and invisible players don't: the other one can't see them. */
+	private static boolean counts(Viewer v) {
+		org.bukkit.entity.Player p = v.player;
+		return p != null && !v.exemptNow && !p.isInvisible();
+	}
+
+	/** Nothing in the way between their eyes. */
+	private static boolean inSight(CaveMap occ, Viewer a, Viewer b) {
+		double dx = b.eyeX - a.eyeX, dy = b.eyeY - a.eyeY, dz = b.eyeZ - a.eyeZ, d = Math.sqrt(dx * dx + dy * dy + dz * dz);
+		return d < 0.5 || dev.wardenworks.antiesp.los.LineOfSight.free(occ, a.eyeX, a.eyeY, a.eyeZ, dx / d, dy / d, dz / d, d) >= d;
 	}
 
 	private static double dist2(Viewer a, Viewer b) {
@@ -82,7 +103,7 @@ public final class Teammates {
 		Viewer t = AntiEsp.VIEWERS.get(target);
 		if (d <= 0 || AntiEsp.config.teammateMinutes <= 0 || t == null || viewer.eyeWorld == null || !viewer.eyeWorld.equals(t.eyeWorld) || dist2(viewer, t) > d * d) return false;
 		Bond b = BONDS.get(Key.of(viewer.uuid, target));
-		return b != null && b.mates;
+		return b != null && b.mates && AntiEsp.tick - b.last <= KEEP;
 	}
 
 	/** Are these two teammates from playing together (for tests)? */
@@ -93,7 +114,7 @@ public final class Teammates {
 
 	static int count() {
 		int n = 0;
-		for (Bond b : BONDS.values()) if (b.mates) n++;
+		for (Bond b : BONDS.values()) if (b.mates && AntiEsp.tick - b.last <= KEEP) n++;
 		return n;
 	}
 

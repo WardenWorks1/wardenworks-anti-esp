@@ -51,6 +51,7 @@ import java.util.logging.Logger;
 import org.bukkit.Bukkit;
 import org.bukkit.GameMode;
 import org.bukkit.Location;
+import org.bukkit.Material;
 import org.bukkit.World;
 import org.bukkit.entity.AnimalTamer;
 import org.bukkit.entity.ArmorStand;
@@ -653,6 +654,17 @@ public final class AntiEsp {
 			float r = RANDOM.nextFloat() - RANDOM.nextFloat();
 			send(v, p, new WrapperPlayServerSoundEffect(w.orb() ? Sounds.ENTITY_EXPERIENCE_ORB_PICKUP : Sounds.ENTITY_ITEM_PICKUP, SoundCategory.PLAYER,
 					blur(l.getX(), l.getY(), l.getZ()), w.orb() ? 0.1F : 0.2F, w.orb() ? r * 0.35F + 0.9F : r * 1.4F + 2.0F, RANDOM.nextLong()));
+		} else if (o instanceof Viewer.Explosion w) {
+			double x = w.at().getX(), y = w.at().getY(), z = w.at().getZ();
+			if (ex || explosionSeen(v, p, m, x, y, z)) {
+				ownPackets++;
+				v.ownPackets++;
+				PacketEvents.getAPI().getPlayerManager().sendPacketSilently(p, w.packet());
+			} else if (w.sound() != null) {
+				// Still heard, but not where exactly. Same volume and pitch as the game gives it.
+				send(v, p, new WrapperPlayServerSoundEffect(w.sound(), SoundCategory.BLOCK, blur(x, y, z), 4.0F,
+						(1.0F + (RANDOM.nextFloat() - RANDOM.nextFloat()) * 0.2F) * 0.7F, RANDOM.nextLong()));
+			}
 		} else if (o instanceof WrapperPlayServerAcknowledgeBlockChanges w) {
 			send(v, p, new WrapperPlayServerAcknowledgeBlockChanges(w.getSequence()));
 		} else if (o instanceof WrapperPlayServerBlockBreakAnimation w) {
@@ -684,6 +696,14 @@ public final class AntiEsp {
 		var g = data.getSoundGroup();
 		Vector3d b = blur(at.getX() + 0.5, at.getY() + 0.5, at.getZ() + 0.5);
 		p.playSound(new Location(p.getWorld(), b.getX(), b.getY(), b.getZ()), g.getBreakSound(), org.bukkit.SoundCategory.BLOCKS, (g.getVolume() + 1) / 2, g.getPitch() * 0.8F);
+	}
+
+	private static boolean explosionSeen(Viewer v, Player p, CaveMap m, double x, double y, double z) {
+		if (hiddenBlock(v, m, Keys.floor(x), Keys.floor(y), Keys.floor(z))) return false;
+		LineOfSight.Origins o = origins(v, p, m);
+		double r = 0.5;
+		return LineOfSight.distanceToBox(o.eyeX(), o.eyeY(), o.eyeZ(), x, y, z, x, y, z) <= config.alwaysVisibleDistance
+				|| LineOfSight.canSeeBox(o, m, x - r, y - r, z - r, x + r, y + r, z + r, o.count, o.main);
 	}
 
 	/** Is this at a player who's hidden from them? */
@@ -755,9 +775,11 @@ public final class AntiEsp {
 		return r;
 	}
 
+	/** The team they're in, if it's one that keeps together: on the same rank's team you can still hurt each other. */
 	private static @Nullable Team team(Player viewer, Entity e) {
 		String entry = e instanceof Player pl ? pl.getName() : e.getUniqueId().toString();
-		return viewer.getScoreboard().getEntryTeam(entry);
+		Team t = viewer.getScoreboard().getEntryTeam(entry);
+		return t == null || t.allowFriendlyFire() ? null : t;
 	}
 
 	/** Things a player is always allowed to see, walls or not. */
@@ -765,6 +787,7 @@ public final class AntiEsp {
 		Entity root = root(target);
 		if (root == root(viewer)) return true; // riding together
 		if (config.showGlowing && (target.isGlowing() || root.isGlowing())) return true;
+		if (target instanceof org.bukkit.entity.Projectile shot && shot.getShooter() == viewer) return true; // their own arrow or pearl
 		if (config.showTeammates) {
 			try {
 				Team a = team(viewer, viewer);
@@ -908,6 +931,24 @@ public final class AntiEsp {
 		return yes;
 	}
 
+	/** Things on the ground close by in the same open air show too, not only the ones in sight. */
+	private static boolean sameAirItem(Player p, Viewer.Pair pair, Entity item, CaveMap occ) {
+		double max = config.sameAirDistance;
+		if (max <= 0 || !(item instanceof org.bukkit.entity.Item)) return false;
+		Location eye = p.getEyeLocation(), at = item.getLocation();
+		if (eye.distanceSquared(at) > max * max) return false;
+		long from = Keys.pos(eye.getBlockX(), eye.getBlockY(), eye.getBlockZ()), to = Keys.pos(at.getBlockX(), at.getBlockY(), at.getBlockZ());
+		if (tick - pair.airAt < (pair.airFrom == from && pair.airTo == to ? 40 : pair.airYes ? 15 : 8)) return pair.airYes;
+		airTurn();
+		if (airSteps > AIR_STEPS / 2) return pair.airYes; // the rest is for players
+		pair.airAt = tick;
+		pair.airFrom = from;
+		pair.airTo = to;
+		pair.airYes = dev.wardenworks.antiesp.los.SameAir.touches(occ, eye.getX(), eye.getY(), eye.getZ(), at.getBlockX(), at.getBlockY(), at.getBlockZ(), 2000);
+		airSteps += dev.wardenworks.antiesp.los.SameAir.steps();
+		return pair.airYes;
+	}
+
 	/** Chests etc. close by that touch the air you're in show too, not only the ones in sight. */
 	private static boolean sameAirBlock(Player p, CaveMap occ, int x, int y, int z, Viewer.Hidden h) {
 		double max = config.sameAirDistance;
@@ -1000,14 +1041,14 @@ public final class AntiEsp {
 				Math.min(o.min(0), box.getMinX()) - 1, Math.min(o.min(2), box.getMinZ()) - 1,
 				Math.max(o.max(0), box.getMaxX()) + 1, Math.max(o.max(2), box.getMaxZ()) + 1)) {
 			skips++;
-			return pair.lastResult || sameAir(p, target, occ);
+			return pair.lastResult || sameAir(p, target, occ) || sameAirItem(p, pair, target, occ);
 		}
 		boolean r = entityLos(o, occ, box, target, fine);
 		pair.sig = sig;
 		pair.lastFine = fine;
 		pair.checkedAt = tick;
 		pair.lastResult = r;
-		return r || sameAir(p, target, occ);
+		return r || sameAir(p, target, occ) || sameAirItem(p, pair, target, occ);
 	}
 
 	/**
@@ -1018,6 +1059,8 @@ public final class AntiEsp {
 		boolean player = e instanceof Player;
 		if (visible) return seen ? player ? 5 : 10 : player ? 2 : 5;
 		if (player) return distSq <= 32 * 32 ? 1 : distSq <= 64 * 64 ? 2 : 4;
+		if (e instanceof org.bukkit.entity.Projectile) return distSq <= 64 * 64 ? 1 : 2; // fast, and there are few
+		if (e instanceof org.bukkit.entity.Item || e instanceof org.bukkit.entity.ExperienceOrb) return distSq <= 16 * 16 ? 2 : distSq <= 32 * 32 ? 4 : distSq <= 64 * 64 ? 10 : 20;
 		return distSq <= 16 * 16 ? 1 : distSq <= 32 * 32 ? 2 : distSq <= 64 * 64 ? 4 : 8;
 	}
 
@@ -1084,8 +1127,12 @@ public final class AntiEsp {
 			Entity hook = t == null ? null : t.hook;
 			if (hook != null && !hook.isValid()) t.hook = hook = null;
 			if (hook != null && hook.getWorld() == p.getWorld() && p.canSee(hook)) {
-				p.hideEntity(pl, hook);
-				p.showEntity(pl, hook);
+				if (Rules.hideableEntity(hook)) {
+					if (!v.blocked.contains(hook.getEntityId())) resend(v, p, hook);
+				} else {
+					p.hideEntity(pl, hook);
+					p.showEntity(pl, hook);
+				}
 			}
 			for (Entity on : shown.getNearbyEntities(16, 16, 16)) {
 				if (on instanceof LivingEntity le && le.isLeashed() && shown.equals(le.getLeashHolder()) && !v.isEntityHidden(on.getEntityId())) {
@@ -1313,10 +1360,23 @@ public final class AntiEsp {
 		}
 	}
 
+	/** Older versions send experience orbs without a UUID: looked up by where they are. */
+	private static @Nullable Entity find(Player p, Viewer.Request r) {
+		if (r.uuid() != null || r.at() == null) return find(r.uuid());
+		try {
+			for (Entity e : p.getWorld().getNearbyEntities(new Location(p.getWorld(), r.at().getX(), r.at().getY(), r.at().getZ()), 4, 4, 4)) {
+				if (e.getEntityId() == r.id()) return e;
+			}
+		} catch (Throwable ignored) {
+			// Folia: another region
+		}
+		return null;
+	}
+
 	/** The network thread held back a spawn (or saw one go out while exempt): decide. */
 	private static void request(Viewer v, Player p, CaveMap occ, boolean ex, Viewer.Request r, boolean decide) {
 		if (v.net.get(r.id()) == null) return; // taken back before we got here
-		Entity e = find(r.uuid());
+		Entity e = find(p, r);
 		if (e == null || e.getEntityId() != r.id()) {
 			// Just removed (that packet is on its way), or never a real entity (another plugin's packet-only NPC): the
 			// last kind can't be checked, so it's sent after all.
@@ -1385,7 +1445,7 @@ public final class AntiEsp {
 			Viewer.Request r = w.request();
 			boolean undecided = v.pairs.get(r.id()) == null && Byte.valueOf(Viewer.HIDDEN).equals(v.net.get(r.id()));
 			if (v.held.get(r.id()) != r.held() && !undecided) continue; // taken back since
-			Entity e = find(r.uuid());
+			Entity e = find(p, r);
 			if (e != null && e.getWorld() == p.getWorld() && !ex && tick - w.since() < MAX_WAIT && !knownUpTo(p, e, occ)) {
 				v.waiting.add(w);
 				continue;
@@ -1580,7 +1640,18 @@ public final class AntiEsp {
 		return d <= 16 * 16 ? 2 : d <= 32 * 32 ? 4 : d <= 64 * 64 ? 8 : d <= 128 * 128 ? 16 : 32;
 	}
 
+	/**
+	 * On the edge of a chunk whose neighbor isn't sent yet: that side looks open. The client doesn't draw a chunk before it
+	 * has the ones next to it either, so there's nothing to see until then.
+	 */
+	private static boolean edgeUnknown(CaveMap occ, int x, int z) {
+		int cx = x >> 4, cz = z >> 4;
+		return (x & 15) == 0 && !occ.known(cx - 1, cz) || (x & 15) == 15 && !occ.known(cx + 1, cz)
+				|| (z & 15) == 0 && !occ.known(cx, cz - 1) || (z & 15) == 15 && !occ.known(cx, cz + 1);
+	}
+
 	private static boolean canSeeBlock(Viewer v, Player p, CaveMap occ, int x, int y, int z, Viewer.Hidden h) {
+		if (edgeUnknown(occ, x, z)) return false; // asked again next time
 		LineOfSight.Origins o = origins(v, p, occ);
 		long sig = o.signature();
 		if (h.sig == sig && tick - h.checkedAt < MAX_REUSE && !occ.changes.changedSince(h.checkedAt,
@@ -1596,6 +1667,7 @@ public final class AntiEsp {
 
 	static boolean canSeeBlock(Viewer v, Player p, CaveMap occ, int x, int y, int z, int id) {
 		checks++;
+		if (edgeUnknown(occ, x, z)) return false;
 		LineOfSight.Origins o = origins(v, p, occ);
 		double minX = x, minY = y, minZ = z, maxX = x + 1, maxY = y + 1, maxZ = z + 1;
 		int[] other = BlockTable.chestOther(id);
@@ -1605,12 +1677,25 @@ public final class AntiEsp {
 			maxX = Math.max(maxX, x + other[0] + 1);
 			maxZ = Math.max(maxZ, z + other[1] + 1);
 		}
+		// Solid on every side: nobody can see it, from anywhere.
+		if (!exposed(occ, x, y, z) && (other == null || !exposed(occ, x + other[0], y, z + other[1]))) return false;
 		double d = LineOfSight.distanceToBox(o.eyeX(), o.eyeY(), o.eyeZ(), minX, minY, minZ, maxX, maxY, maxZ);
-		if (d <= config.blockAlwaysVisibleDistance
-				&& (exposed(occ, x, y, z) || (other != null && exposed(occ, x + other[0], y, z + other[1])))) {
-			return true;
+		if (d <= config.blockAlwaysVisibleDistance) return true;
+		if (LineOfSight.canSeeBlockBox(o, occ, minX, minY, minZ, maxX, maxY, maxZ, 2, d <= 32 ? o.count : o.main)) return true;
+		return BlockTable.material(id) == Material.BEACON && beamInSight(p, o, occ, x, y, z);
+	}
+
+	/** A beacon that's on has a beam you can see from far away, also when the beacon itself is behind something. */
+	private static boolean beamInSight(Player p, LineOfSight.Origins o, CaveMap occ, int x, int y, int z) {
+		try {
+			if (!(p.getWorld().getBlockAt(x, y, z).getState() instanceof org.bukkit.block.Beacon b) || b.getTier() <= 0) return false;
+		} catch (Throwable t) {
+			return false; // Folia: another region
 		}
-		return LineOfSight.canSeeBlockBox(o, occ, minX, minY, minZ, maxX, maxY, maxZ, 2, d <= 32 ? o.count : o.main);
+		for (int up = 4; up <= 64; up *= 2) {
+			if (LineOfSight.canSeeBlockBox(o, occ, x, y + up, z, x + 1, y + up + 3, z + 1, 2, o.main)) return true;
+		}
+		return false;
 	}
 
 	private static final int[][] DIRS = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
@@ -1724,6 +1809,13 @@ public final class AntiEsp {
 	/** One block change for this player. Returns the id to send, or -1 to send nothing. */
 	private static int blockChange(Viewer v, Player p, CaveMap m, boolean ex, int x, int y, int z, int id) {
 		m.blockSent(x, y, z, BlockTable.seeThrough(id));
+		if (BlockTable.seeThrough(id) && !v.hiddenBlocks.isEmpty()) {
+			// Dug open: a hidden block right behind it is looked at this same tick, so it doesn't change in front of them.
+			for (int[] d : DIRS) {
+				Viewer.Hidden next = v.hiddenBlocks.get(Keys.pos(x + d[0], y + d[1], z + d[2]));
+				if (next != null && next.nextCheck > tick) v.addBlock(next.pos, next.chunk, tick, next.realId);
+			}
+		}
 		if (Caves.withhold(v, p, m, ex, x, y, z)) return -1; // they have fill there (or can't see it) and keep it
 		if (!config.hideBlocks) return id;
 		long key = Keys.pos(x, y, z);
@@ -1827,6 +1919,7 @@ public final class AntiEsp {
 				int s = (int) (f >>> 40), i = (int) (f >>> 24 & 0xFFFF), id = (int) (f & 0xFFFFFF);
 				secs[s].set(i & 15, i >> 8, (i >> 4) & 15, id);
 			}
+			lowerHeights(col, secs, fakes);
 		}
 		// Block entities of hidden blocks: kept back until they're shown.
 		TileEntity[] tiles = col.getTileEntities();
@@ -1855,6 +1948,31 @@ public final class AntiEsp {
 		}
 		if (covered != null && w.getLightData() != null) Caves.maskLight(w.getLightData(), covered);
 		send(v, p, new WrapperPlayServerChunkData(out, w.getLightData(), w.isIgnoreOldData()));
+	}
+
+	/** The height maps that come with a chunk still count a chest that was swapped for air: brought down to what's sent. */
+	private static void lowerHeights(Column col, BaseChunk[] secs, LongArrayList fakes) {
+		java.util.Map<String, long[]> maps = new java.util.HashMap<>();
+		if (col.getHeightmaps() != null) {
+			for (var e : col.getHeightmaps().entrySet()) maps.put(e.getKey().getSerializationKey(), e.getValue());
+		} else if (col.getHeightMaps() != null) {
+			for (var e : col.getHeightMaps().getTags().entrySet()) {
+				if (e.getValue() instanceof com.github.retrooper.packetevents.protocol.nbt.NBTLongArray a) maps.put(e.getKey(), a.getValue());
+			}
+		}
+		int bits = 32 - Integer.numberOfLeadingZeros(secs.length * 16), per = 64 / bits;
+		long mask = (1L << bits) - 1;
+		for (var e : maps.entrySet()) {
+			long[] data = e.getValue();
+			if (data == null || data.length != (256 + per - 1) / per) continue;
+			boolean surface = e.getKey().startsWith("WORLD_SURFACE"), leaves = !e.getKey().endsWith("NO_LEAVES");
+			for (int k = 0; k < fakes.size(); k++) {
+				int i = (int) (fakes.getLong(k) >>> 24 & 0xFFFF), x = i & 15, z = i >> 4 & 15, cell = z << 4 | x, shift = cell % per * bits;
+				int h = (int) (data[cell / per] >>> shift & mask), was = h;
+				while (h > 0 && !BlockTable.counts(secs[h - 1 >> 4] == null ? BlockTable.AIR : secs[h - 1 >> 4].getBlockId(x, h - 1 & 15, z), surface, leaves)) h--;
+				if (h != was) data[cell / per] = data[cell / per] & ~(mask << shift) | (long) h << shift;
+			}
+		}
 	}
 
 	// ---------------------------------------------------------------- sounds

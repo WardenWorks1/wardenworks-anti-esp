@@ -17,6 +17,7 @@ import com.github.retrooper.packetevents.protocol.world.waypoint.ChunkWaypointIn
 import com.github.retrooper.packetevents.protocol.world.waypoint.TrackedWaypoint;
 import com.github.retrooper.packetevents.protocol.world.waypoint.Vec3iWaypointInfo;
 import com.github.retrooper.packetevents.protocol.world.waypoint.WaypointInfo;
+import com.github.retrooper.packetevents.util.Vector3d;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerAcknowledgeBlockChanges;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerBlockAction;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerBlockBreakAnimation;
@@ -29,10 +30,12 @@ import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerEf
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerEntityEquipment;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerEntityMetadata;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerEntitySoundEffect;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerExplosion;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerMultiBlockChange;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerPlayerInfoRemove;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerSoundEffect;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerSpawnEntity;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerSpawnExperienceOrb;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerUnloadChunk;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerUpdateLight;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerWaypoint;
@@ -44,6 +47,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import org.bukkit.entity.EntityType;
+import org.bukkit.entity.Projectile;
 
 /**
  * The network side. Runs on Netty threads, never takes AntiEsp.LOCK.
@@ -114,7 +118,9 @@ public final class PacketHandler extends PacketListenerAbstract {
 			} else if (type == PacketType.Play.Server.ENTITY_SOUND_EFFECT) {
 				if (!v.blocked.isEmpty()) entitySound(event, v);
 			} else if (type == PacketType.Play.Server.SPAWN_EXPERIENCE_ORB) {
-				v.orbs.add(peekVarInt(event));
+				orb(event, v);
+			} else if (type == PacketType.Play.Server.EXPLOSION) {
+				explosion(event, v);
 			} else if (BY_ID.contains(type)) {
 				byId(event, v, type);
 				if (type == PacketType.Play.Server.COLLECT_ITEM && !event.isCancelled() && !v.blocked.isEmpty()) pickup(event, v);
@@ -178,11 +184,55 @@ public final class PacketHandler extends PacketListenerAbstract {
 		if (bt == EntityType.PLAYER) v.playerIds.add(eid);
 		else if (bt == EntityType.EXPERIENCE_ORB) v.orbs.add(eid);
 		if (eid == v.selfId || !Rules.hideableType(bt)) return;
-		UUID uuid = w.getUUID().orElse(null);
+		hold(event, v, eid, w.getUUID().orElse(null), null, start, atOnce(v, bt, w));
+	}
+
+	/** Older versions have a packet of their own for experience orbs, without a UUID. */
+	private static void orb(PacketSendEvent event, Viewer v) {
+		int start = ByteBufHelper.readerIndex(event.getByteBuf());
+		WrapperPlayServerSpawnExperienceOrb w = new WrapperPlayServerSpawnExperienceOrb(event);
+		v.orbs.add(w.getEntityId());
+		if (Rules.hideableType(EntityType.EXPERIENCE_ORB)) hold(event, v, w.getEntityId(), null, new Vector3d(w.getX(), w.getY(), w.getZ()), start, false);
+		else ByteBufHelper.readerIndex(event.getByteBuf(), start);
+	}
+
+	/**
+	 * Sent on without waiting a tick, for fighting: what they shot themselves or someone in sight shot, and a crystal or
+	 * TNT right next to them. The tick still checks it after.
+	 */
+	private static boolean atOnce(Viewer v, EntityType type, WrapperPlayServerSpawnEntity w) {
+		Class<?> k = type.getEntityClass();
+		if (k != null && Projectile.class.isAssignableFrom(k)) {
+			int by = w.getData();
+			return by != 0 && (by == v.selfId || Byte.valueOf(Viewer.VISIBLE).equals(v.net.get(by)));
+		}
+		return (type == EntityType.END_CRYSTAL || type == EntityType.TNT) && near(v, w.getPosition(), 6);
+	}
+
+	private static boolean near(Viewer v, Vector3d at, double r) {
+		double dx = at.getX() - v.eyeX, dy = at.getY() - v.eyeY, dz = at.getZ() - v.eyeZ;
+		return dx * dx + dy * dy + dz * dz <= r * r;
+	}
+
+	/** Explosions tell exactly where they are. One that pushes them (or is right there) goes out at once, the rest is looked at. */
+	private static void explosion(PacketSendEvent event, Viewer v) {
+		if (v.exemptNow || !AntiEsp.config.enabled || AntiEsp.paused || !AntiEsp.config.hide.other) return;
+		int start = ByteBufHelper.readerIndex(event.getByteBuf());
+		WrapperPlayServerExplosion w = new WrapperPlayServerExplosion(event);
+		ByteBufHelper.readerIndex(event.getByteBuf(), start);
+		Vector3d push = w.getKnockback();
+		if (push != null && push.getX() * push.getX() + push.getY() * push.getY() + push.getZ() * push.getZ() > 1e-6 || near(v, w.getPosition(), 6)) return;
+		Object copy = event.getFullBufferClone();
+		event.setCancelled(true);
+		v.queue.add(new Viewer.Explosion(w.getPosition(), w.getExplosionSoundOrNull(), copy));
+	}
+
+	/** A hideable entity's spawn: kept back until the tick has decided, unless it's known they can have it. */
+	private static void hold(PacketSendEvent event, Viewer v, int eid, UUID uuid, Vector3d at, int start, boolean atOnce) {
 		v.user = event.getUser();
-		if (v.exemptNow || !AntiEsp.config.enabled || AntiEsp.paused) {
+		if (atOnce && v.net.get(eid) == null || v.exemptNow || !AntiEsp.config.enabled || AntiEsp.paused) {
 			setState(v, eid, Viewer.VISIBLE);
-			v.queue.add(new Viewer.Request(eid, uuid, true, null));
+			v.queue.add(new Viewer.Request(eid, uuid, true, null, at));
 			return;
 		}
 		Byte state = v.net.get(eid);
@@ -196,7 +246,7 @@ public final class PacketHandler extends PacketListenerAbstract {
 		event.setCancelled(true);
 		setState(v, eid, Viewer.PENDING);
 		v.held.put(eid, held);
-		v.queue.add(new Viewer.Request(eid, uuid, false, held));
+		v.queue.add(new Viewer.Request(eid, uuid, false, held, at));
 	}
 
 	static void setState(Viewer v, int eid, byte state) {
@@ -269,7 +319,10 @@ public final class PacketHandler extends PacketListenerAbstract {
 		}
 	}
 
-	/** Locator bar: a player we don't know to be in sight only shows as a direction. */
+	/** Hidden players' directions point at the middle of a square this wide: two of them from different spots don't give the exact place. */
+	private static final double LOCATOR_GRID = 64;
+
+	/** Locator bar: a player we don't know to be in sight only shows as a rough direction. */
 	private static void waypoint(PacketSendEvent event, Viewer v) {
 		WrapperPlayServerWaypoint w = new WrapperPlayServerWaypoint(event);
 		TrackedWaypoint wp = w.getWaypoint();
@@ -299,8 +352,14 @@ public final class PacketHandler extends PacketListenerAbstract {
 			tx = (ci.getChunkX() << 4) + 8;
 			tz = (ci.getChunkZ() << 4) + 8;
 		} else {
-			return; // already direction only (or nothing)
+			// Direction only already (far away). That one is exact, and two of those cross right at them.
+			Viewer t = AntiEsp.existing(target);
+			if (!(info instanceof AzimuthWaypointInfo) || t == null || t.eyeWorld == null || !t.eyeWorld.equals(v.eyeWorld)) return;
+			tx = t.eyeX;
+			tz = t.eyeZ;
 		}
+		tx = Math.floor(tx / LOCATOR_GRID) * LOCATOR_GRID + LOCATOR_GRID / 2;
+		tz = Math.floor(tz / LOCATOR_GRID) * LOCATOR_GRID + LOCATOR_GRID / 2;
 		float angle = (float) Math.atan2(v.eyeX - tx, tz - v.eyeZ); // same as the game: a yaw, 0 = south
 		w.setWaypoint(new TrackedWaypoint(wp.getIdentifier(), wp.getIcon(), new AzimuthWaypointInfo(angle)));
 		event.markForReEncode(true);

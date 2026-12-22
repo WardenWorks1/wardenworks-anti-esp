@@ -8,13 +8,13 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
 
 /**
- * Who plays together. Players who've spent teammateMinutes near each other (within TOGETHER blocks, added up) without
- * hurting each other count as teammates, the same as players on one scoreboard team. Teammates see each other through
+ * Who plays together. Players who've spent teammateMinutes near each other (within TOGETHER blocks and in plain sight of
+ * each other, added up) without hurting each other count as teammates. Teammates see each other through
  * walls up to teammateDistance blocks: boxing yourself in doesn't make your friend's name tag vanish.
  *
- * Hurting each other (a hit, an arrow) ends it, and time together doesn't count again for COOLDOWN. Someone who
- * follows you around for minutes without attacking gets the same, but only that close, and you saw them all along.
- * Kept until the server stops (by UUID: leaving and coming back keeps it).
+ * Hurting each other (a hit, an arrow) ends it, and time together doesn't count again for COOLDOWN. Lurking behind a
+ * wall doesn't count, and it wears off KEEP after they last saw each other: standing next to someone at spawn once
+ * isn't worth much. By UUID: leaving and coming back keeps it.
  */
 public final class Teammates {
 	/** Close enough to count as playing together, in blocks. */
@@ -25,6 +25,8 @@ public final class Teammates {
 	static final int EVERY = 20;
 	/** Pairs that aren't teammates are forgotten after this long without being near each other (ticks). */
 	private static final int FORGET = 30 * 60 * 20;
+	/** Teammates stay that this long after they last saw each other (ticks). */
+	static final int KEEP = 15 * 60 * 20;
 
 	private static final class Bond {
 		int ticks;
@@ -52,10 +54,14 @@ public final class Teammates {
 			for (int j = i + 1; j < n; j++) {
 				ServerPlayer b = players.get(j);
 				boolean hurt = hurt(a, b) || hurt(b, a);
-				boolean near = a.level() == b.level() && a.distanceToSqr(b) <= TOGETHER * TOGETHER;
+				boolean near = a.level() == b.level() && a.distanceToSqr(b) <= TOGETHER * TOGETHER && !hurt && counts(a) && counts(b) && inSight(a, b);
 				if (!hurt && !near) continue;
 				Key k = Key.of(a.getUUID(), b.getUUID());
 				Bond bond = BONDS.computeIfAbsent(k, x -> new Bond());
+				if (now - bond.last > (bond.mates ? KEEP : FORGET)) {
+					bond.mates = false;
+					bond.ticks = 0;
+				}
 				bond.last = now;
 				if (hurt) {
 					bond.ticks = 0;
@@ -66,7 +72,19 @@ public final class Teammates {
 				}
 			}
 		}
-		if (now % (EVERY * 300) == 0) BONDS.values().removeIf(b -> !b.mates && now - b.last > FORGET);
+		if (now % (EVERY * 300) == 0) BONDS.values().removeIf(b -> now - b.last > FORGET);
+	}
+
+	/** Spectators and invisible players don't: the other one can't see them. */
+	private static boolean counts(ServerPlayer p) {
+		return !p.isInvisible() && !AntiEsp.exempt(p, AntiEsp.view(p));
+	}
+
+	/** Nothing in the way between their eyes. */
+	private static boolean inSight(ServerPlayer a, ServerPlayer b) {
+		net.minecraft.world.phys.Vec3 e = a.getEyePosition(), to = b.getEyePosition().subtract(e);
+		double d = to.length();
+		return d < 0.5 || dev.wardenworks.antiesp.los.LineOfSight.free(AntiEsp.occluder(dev.wardenworks.antiesp.Compat.level(a)), e.x, e.y, e.z, to.x / d, to.y / d, to.z / d, d) >= d;
 	}
 
 	/** Did `a` hurt `b`, or `b` hurt `a`, since the last count? (Arrows count as the shooter's.) */
@@ -91,7 +109,7 @@ public final class Teammates {
 		double d = AntiEsp.config.teammateDistance;
 		if (d <= 0 || AntiEsp.config.teammateMinutes <= 0 || viewer.level() != t.level() || viewer.distanceToSqr(t) > d * d) return false;
 		Bond b = BONDS.get(Key.of(viewer.getUUID(), t.getUUID()));
-		return b != null && b.mates;
+		return b != null && b.mates && AntiEsp.now() - b.last <= KEEP;
 	}
 
 	/** Are these two teammates from playing together (for tests and /antiesp)? */
@@ -102,7 +120,7 @@ public final class Teammates {
 
 	static int count() {
 		int n = 0;
-		for (Bond b : BONDS.values()) if (b.mates) n++;
+		for (Bond b : BONDS.values()) if (b.mates && AntiEsp.now() - b.last <= KEEP) n++;
 		return n;
 	}
 

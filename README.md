@@ -9,19 +9,22 @@ Grab a jar from [Releases](../../releases):
 
 On Paper or Purpur, turn off the built-in anti-xray (`anticheat.anti-xray.enabled: false` in the world config) or the two will fight over chunks.
 
-It's still a beta. Fabric, Forge and NeoForge on 1.21.11 passed our spy tests. The 1.21.1 Forge and NeoForge builds start fine but haven't been tested much, the older Fabric builds haven't been run on a real server yet, and the plugin is newer too. If something breaks, open an issue.
+It's still a beta. We test it with fake players that write down every packet they get. That's been done on every Fabric build, NeoForge, Forge 1.21.11 and Paper 1.21.11. The Forge 1.21.1 build only got compiled for this version, and Spigot and older Paper versions haven't been tested much. If something breaks, open an issue.
 
 ## What it hides
 
 - players and mobs behind walls
 - armor stands, item frames, minecarts and boats behind walls
-- chests, barrels, shulkers, spawners and other containers until you can see them
-- caves and bases you can't see (they get sent as stone, ores too)
+- dropped items, arrows, pearls, XP, TNT, end crystals and explosions behind walls
+- chests, barrels, shulkers, spawners, signs, beds, beacons and other blocks people build with, until you can see them
+- caves and bases you can't see (they get sent as stone, ores too), in the Nether and the End as well. Big open spaces there are still sent
 - other players' exact health, armor durability and enchants
 - where sounds come from, for things you can't see (you still hear them)
 - block breaking cracks from players you can't see
 
-Spectators see everything. Stuff within 4 blocks, players and chests in the same open air within 30 blocks, teammates, pets and whoever you're fighting always show up, and if it isn't sure it shows the thing. It should never hide something you're meant to see.
+Spectators see everything. Stuff within 4 blocks, players, drops and chests in the same open air within 30 blocks, teammates, pets and whoever you're fighting always show up, and if it isn't sure it shows the thing. It should never hide something you're meant to see.
+
+A scoreboard team only counts as teammates if friendly fire is off for it. Rank plugins put everyone with the same rank in one team, and they'd see each other through walls otherwise.
 
 ## Commands
 
@@ -41,7 +44,7 @@ Every option has a comment in the file.
 
 ## Performance
 
-It gets 3 ms per tick by default and pushes anything left over to the next tick. In our tests, 30 players and 300 mobs added about 0.5 ms per tick.
+It gets 3 ms per tick by default and pushes anything left over to the next tick. In our load test on the mod versions, 30 players walking around in a maze with 300 mobs added 1.5 to 5 ms per tick, depending on how busy the PC was. If that's too much, lower `tickBudgetMs` in the config, things just take a bit longer to show up then.
 
 ## Stats
 
