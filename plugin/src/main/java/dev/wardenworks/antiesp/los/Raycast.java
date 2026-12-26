@@ -8,6 +8,11 @@ public final class Raycast {
 	@FunctionalInterface
 	public interface Occluder {
 		boolean occludes(int x, int y, int z);
+
+		/** See Raycast.clear. Here so a world that knows its blocks can do it faster. */
+		default boolean clear(double ox, double oy, double oz, double tx, double ty, double tz) {
+			return Raycast.clear(this, ox, oy, oz, tx, ty, tz);
+		}
 	}
 
 	private Raycast() {

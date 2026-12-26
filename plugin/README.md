@@ -41,6 +41,7 @@ The plugin can't hook the game the way the mod does, so some things work differe
 
 - The world is learned from what the server sends players (chunk and block packets). Chunks nobody has loaded don't block sight.
 - Chunk and block packets are held back and handled at the player's next tick, so they arrive up to one tick later.
+- What players can see of caves is worked out on up to three threads of its own, next to the server. On Paper it goes out at the end of the same tick if it's done by then.
 - Hidden entities are taken away with Bukkit's `hideEntity` and given back with `showEntity`. The tab list entry is kept. Bukkit also skips collisions with entities a player can't see, which only matters right at the edge of sight.
 - A new entity's first spawn is held until the next tick decides if it's in sight.
 - On Spigot the see-through check is approximate (`Material.isOccluding`), so a few blocks like ice and spawners count as solid. Paper, Purpur and Folia use the game's own answer.

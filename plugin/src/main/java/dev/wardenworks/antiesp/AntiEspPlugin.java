@@ -6,6 +6,7 @@ import dev.wardenworks.antiesp.core.AntiEsp;
 import dev.wardenworks.antiesp.core.Caves;
 import dev.wardenworks.antiesp.core.PacketHandler;
 import dev.wardenworks.antiesp.core.Platform;
+import dev.wardenworks.antiesp.core.TickEnd;
 import dev.wardenworks.antiesp.world.BlockTable;
 import io.github.retrooper.packetevents.factory.spigot.SpigotPacketEventsBuilder;
 import org.bukkit.Bukkit;
@@ -54,6 +55,7 @@ public final class AntiEspPlugin extends JavaPlugin implements Listener {
 		}
 		if (!Platform.FOLIA) {
 			Bukkit.getScheduler().runTaskTimer(this, AntiEsp::tickAll, 1L, 1L);
+			if (Platform.PAPER) getServer().getPluginManager().registerEvents(new TickEnd(), this);
 		}
 		for (Player p : Bukkit.getOnlinePlayers()) join(p);
 		getLogger().info("[Anti-ESP] Running on " + Bukkit.getName() + " " + Bukkit.getBukkitVersion()

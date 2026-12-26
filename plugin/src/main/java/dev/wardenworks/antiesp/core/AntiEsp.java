@@ -2,6 +2,7 @@ package dev.wardenworks.antiesp.core;
 
 import com.github.retrooper.packetevents.PacketEvents;
 import com.github.retrooper.packetevents.manager.server.ServerVersion;
+import com.github.retrooper.packetevents.netty.buffer.ByteBufHelper;
 import com.github.retrooper.packetevents.netty.channel.ChannelHelper;
 import com.github.retrooper.packetevents.protocol.nbt.NBTCompound;
 import com.github.retrooper.packetevents.protocol.player.User;
@@ -10,10 +11,6 @@ import com.github.retrooper.packetevents.protocol.sound.Sounds;
 import com.github.retrooper.packetevents.protocol.world.chunk.BaseChunk;
 import com.github.retrooper.packetevents.protocol.world.chunk.Column;
 import com.github.retrooper.packetevents.protocol.world.chunk.TileEntity;
-import com.github.retrooper.packetevents.protocol.world.chunk.impl.v_1_18.Chunk_v1_18;
-import com.github.retrooper.packetevents.protocol.world.chunk.palette.DataPalette;
-import com.github.retrooper.packetevents.protocol.world.chunk.palette.GlobalPalette;
-import com.github.retrooper.packetevents.protocol.world.chunk.palette.Palette;
 import com.github.retrooper.packetevents.protocol.world.states.WrappedBlockState;
 import com.github.retrooper.packetevents.util.Vector3d;
 import com.github.retrooper.packetevents.util.Vector3i;
@@ -46,6 +43,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import org.bukkit.Bukkit;
@@ -165,6 +163,7 @@ public final class AntiEsp {
 						drain(v, p);
 						for (Viewer.Unknown u : v.unknown) release(v, u.id(), u.held());
 						for (Viewer.Waiting w : v.waiting) release(v, w.request().id(), w.request().held());
+						ship(v, p);
 						if (v.world != null && v.world.equals(p.getWorld().getUID())) {
 							LongOpenHashSet chunks = resend.computeIfAbsent(p.getWorld(), w -> new LongOpenHashSet());
 							chunks.addAll(v.blocksByChunk.keySet());
@@ -204,7 +203,14 @@ public final class AntiEsp {
 			MAX_HEALTH.clear();
 			Teammates.clear();
 			MAPS.clear();
-			CaveSight.forget();
+			ONLINE.clear();
+			Looks.stop();
+		}
+		// PacketEvents is gone in a moment: what's handed over has to be out before that.
+		try {
+			for (int i = 0; i < 200 && UNDERWAY.get() > 0; i++) Thread.sleep(10);
+		} catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
 		}
 	}
 
@@ -370,13 +376,17 @@ public final class AntiEsp {
 
 	// ---------------------------------------------------------------- every tick
 
+	/** Everyone who's playing, this tick. */
+	private static final List<Viewer> ONLINE = new ArrayList<>();
+
 	/** Paper and Spigot: one task on the main thread does everyone. */
 	public static void tickAll() {
 		synchronized (LOCK) {
 			tick++;
 			if (!started) return;
 			long start = System.nanoTime();
-			List<Viewer> list = new ArrayList<>();
+			List<Viewer> list = ONLINE;
+			list.clear();
 			for (Viewer v : VIEWERS.values()) {
 				Player p = v.player;
 				if (p == null) continue;
@@ -385,14 +395,11 @@ public final class AntiEsp {
 					continue;
 				}
 				list.add(v);
-				publishEye(v, p);
-				try {
-					drain(v, p);
-				} catch (Throwable t) {
-					problem(t);
-				}
+				receive(v, p);
 			}
 			worldTick(start);
+			// The looks first: other threads work them out while the rest goes on here.
+			for (Viewer v : list) look(v, list.size());
 			// Someone else goes first each tick, so the same players don't always get what's left of the time.
 			int n = list.size();
 			for (int i = 0; i < n; i++) {
@@ -400,7 +407,35 @@ public final class AntiEsp {
 				Player p = v.player;
 				if (p != null) viewerTick(v, p, start);
 			}
+			for (int i = 0; i < n; i++) {
+				Viewer v = list.get((int) ((i + tick) % n));
+				Player p = v.player;
+				if (p != null) cavesTick(v, p, start);
+			}
 			finish(start);
+		}
+	}
+
+	/** Paper only, at the very end of the server's tick: looks that got done in the meantime go out now, not a tick later. */
+	public static void tickEnd() {
+		synchronized (LOCK) {
+			if (!started) return;
+			long start = System.nanoTime();
+			boolean any = false;
+			for (Viewer v : ONLINE) {
+				Player p = v.player;
+				if (p == null || v.world == null) continue;
+				try {
+					if (!Caves.collect(v)) continue;
+					any = true;
+					CaveMap m = MAPS.get(v.world);
+					if (m != null) Caves.flush(v, p, m, Caves.SEND);
+					ship(v, p);
+				} catch (Throwable t) {
+					problem(t);
+				}
+			}
+			if (any) tickNanos[(int) Math.floorMod(tick, (long) tickNanos.length)] += System.nanoTime() - start;
 		}
 	}
 
@@ -413,18 +448,37 @@ public final class AntiEsp {
 			Viewer v = VIEWERS.get(p.getUniqueId());
 			if (v == null || v.player == null) return;
 			long start = System.nanoTime();
-			publishEye(v, p);
-			try {
-				drain(v, p);
-			} catch (Throwable e) {
-				problem(e);
-			}
+			receive(v, p);
 			if (worldTickDone != tick) {
 				worldTickDone = tick;
 				worldTick(start);
 			}
+			look(v, VIEWERS.size());
 			viewerTick(v, p, start);
+			cavesTick(v, p, start);
 			finish(start);
+		}
+	}
+
+	/** The start of a player's tick: where they are, what they can see (if a look is done), and the packets held for them. */
+	private static void receive(Viewer v, Player p) {
+		try {
+			publishEye(v, p);
+			Caves.collect(v);
+			drain(v, p);
+		} catch (Throwable t) {
+			problem(t);
+		}
+	}
+
+	private static void look(Viewer v, int players) {
+		Player p = v.player;
+		if (p == null || v.world == null) return;
+		try {
+			CaveMap m = MAPS.get(v.world);
+			if (m != null && v.world.equals(p.getWorld().getUID())) Caves.ask(v, p, m, players);
+		} catch (Throwable t) {
+			problem(t);
 		}
 	}
 
@@ -491,14 +545,27 @@ public final class AntiEsp {
 				if (!v.waiting.isEmpty()) decideWaiting(v, p, m, ex);
 				outOfTime = entitiesAndBlocks(v, p, m, ex, start, budget);
 				flushShown(v, p);
-				boolean late = outOfTime || System.nanoTime() - start > budget;
-				Caves.tickViewer(v, p, m, ex, late);
-				if (v.rehide != null) rehideSome(v, p, late ? 4 : REHIDE_PER_TICK);
 			}
 			if (outOfTime) budgetHits++;
 		} catch (Throwable t) {
 			problem(t);
 		}
+	}
+
+	/** The end of a player's tick: their caves, and everything that's queued for them goes out. */
+	private static void cavesTick(Viewer v, Player p, long start) {
+		try {
+			CaveMap m = v.world == null ? null : MAPS.get(v.world);
+			if (m != null && v.world.equals(p.getWorld().getUID())) {
+				boolean late = System.nanoTime() - start > (long) (config.tickBudgetMs * 1_000_000);
+				Caves.collect(v);
+				Caves.tickViewer(v, p, m, v.exemptNow, late);
+				if (v.rehide != null) rehideSome(v, p, late ? 4 : REHIDE_PER_TICK);
+			}
+		} catch (Throwable t) {
+			problem(t);
+		}
+		ship(v, p);
 	}
 
 	// ---------------------------------------------------------------- the held packets
@@ -539,6 +606,7 @@ public final class AntiEsp {
 			} catch (Throwable t) {
 				problem(t);
 				// fail-open: send it as it came
+				if (o instanceof Viewer.ChunkIn c) o = c.chunk();
 				if (o instanceof PacketWrapper<?> pw) {
 					pw.buffer = null; // the network thread's, long since used for something else
 					send(v, p, pw);
@@ -583,11 +651,9 @@ public final class AntiEsp {
 			}
 		} else if (o instanceof Viewer.Particles w) {
 			if (ex || (!Caves.covered(v.caves, m.minSection, w.x(), w.y(), w.z()) && !byHiddenPlayer(v, w.x() + 0.5, w.y() + 0.5, w.z() + 0.5))) {
-				ownPackets++;
-				v.ownPackets++;
-				PacketEvents.getAPI().getPlayerManager().sendPacketSilently(p, w.packet());
+				send(v, w.packet());
 			}
-		} else if (o instanceof WrapperPlayServerChunkData w) {
+		} else if (o instanceof Viewer.ChunkIn w) {
 			chunk(v, p, m, ex, w);
 		} else if (o instanceof WrapperPlayServerUnloadChunk w) {
 			long key = Keys.chunk(w.getChunkX(), w.getChunkZ());
@@ -604,16 +670,18 @@ public final class AntiEsp {
 			if (id >= 0) send(v, p, new WrapperPlayServerBlockChange(at, id));
 		} else if (o instanceof WrapperPlayServerMultiBlockChange w) {
 			Vector3i sp = w.getChunkPosition();
-			List<WrapperPlayServerMultiBlockChange.EncodedBlock> out = new ArrayList<>();
-			for (WrapperPlayServerMultiBlockChange.EncodedBlock b : w.getBlocks()) {
+			var blocks = w.getBlocks();
+			short[] where = new short[blocks.length];
+			int[] ids = new int[blocks.length];
+			int n = 0;
+			for (var b : blocks) {
 				int x = (sp.getX() << 4) + (b.getX() & 15), y = (sp.getY() << 4) + (b.getY() & 15), z = (sp.getZ() << 4) + (b.getZ() & 15);
 				int id = blockChange(v, p, m, ex, x, y, z, b.getBlockId());
-				if (id >= 0) out.add(new WrapperPlayServerMultiBlockChange.EncodedBlock(id, x & 15, y & 15, z & 15));
+				if (id < 0) continue;
+				where[n] = Keys.rel(x, y, z);
+				ids[n++] = id;
 			}
-			if (!out.isEmpty()) {
-				send(v, p, new WrapperPlayServerMultiBlockChange(sp, w.getTrustEdges(),
-						out.toArray(new WrapperPlayServerMultiBlockChange.EncodedBlock[0])));
-			}
+			sendSection(v, p, sp.getX(), sp.getY(), sp.getZ(), where, ids, n);
 		} else if (o instanceof WrapperPlayServerBlockEntityData w) {
 			Vector3i at = w.getPosition();
 			WrapperPlayServerBlockEntityData copy = new WrapperPlayServerBlockEntityData(at, w.getType(), nbt(w.getNBT()));
@@ -657,9 +725,7 @@ public final class AntiEsp {
 		} else if (o instanceof Viewer.Explosion w) {
 			double x = w.at().getX(), y = w.at().getY(), z = w.at().getZ();
 			if (ex || explosionSeen(v, p, m, x, y, z)) {
-				ownPackets++;
-				v.ownPackets++;
-				PacketEvents.getAPI().getPlayerManager().sendPacketSilently(p, w.packet());
+				send(v, w.packet());
 			} else if (w.sound() != null) {
 				// Still heard, but not where exactly. Same volume and pitch as the game gives it.
 				send(v, p, new WrapperPlayServerSoundEffect(w.sound(), SoundCategory.BLOCK, blur(x, y, z), 4.0F,
@@ -726,9 +792,75 @@ public final class AntiEsp {
 	}
 
 	static void send(Viewer v, Player p, PacketWrapper<?> w) {
+		send(v, w);
+	}
+
+	/** Queues something for this player: a packet, one as raw bytes, or a ChunkOut. It goes out with the next ship(). */
+	private static void send(Viewer v, Object packet) {
 		ownPackets++;
 		v.ownPackets++;
-		PacketEvents.getAPI().getPlayerManager().sendPacketSilently(p, w);
+		v.out.add(packet);
+	}
+
+	/** Handed to network threads and not written yet. */
+	private static final AtomicInteger UNDERWAY = new AtomicInteger();
+
+	/** Hands what's queued for this player to their network thread, which writes it down and sends it in one go. */
+	static void ship(Viewer v, Player p) {
+		if (v.out.isEmpty()) return;
+		Object[] list = v.out.toArray();
+		v.out.clear();
+		v.outChunk = false;
+		User known = v.user, u = known != null ? known : PacketEvents.getAPI().getPlayerManager().getUser(p);
+		if (u == null || !inLoop(u, () -> write(u, list))) {
+			// They just left.
+			for (Object o : list) if (!(o instanceof PacketWrapper<?>) && !(o instanceof ChunkOut)) ByteBufHelper.release(o);
+		}
+	}
+
+	/** Entities go out right away, not with the rest of the tick: the chunks they're in have to be on their way before that. */
+	private static void chunksFirst(Viewer v) {
+		Player p = v.player;
+		if (v.outChunk && p != null) ship(v, p);
+	}
+
+	private static boolean inLoop(User u, Runnable r) {
+		UNDERWAY.incrementAndGet();
+		try {
+			ChannelHelper.runInEventLoop(u.getChannel(), () -> {
+				try {
+					r.run();
+				} finally {
+					UNDERWAY.decrementAndGet();
+				}
+			});
+			return true;
+		} catch (Throwable t) {
+			UNDERWAY.decrementAndGet();
+			return false;
+		}
+	}
+
+	/** On the player's network thread. */
+	private static void write(User u, Object[] list) {
+		for (Object o : list) {
+			try {
+				if (o instanceof ChunkOut c) {
+					try {
+						o = c.finish();
+					} catch (Throwable t) {
+						problem(t); // fail-open: as it came
+						c.chunk().buffer = null;
+						o = c.chunk();
+					}
+				}
+				if (o instanceof PacketWrapper<?> w) u.writePacketSilently(w);
+				else u.writePacketSilently(o);
+			} catch (Throwable t) {
+				problem(t);
+			}
+		}
+		u.flushPackets();
 	}
 
 	/** Swapped-out chest etc., or a block in a hidden cave the player got as fill. */
@@ -995,7 +1127,29 @@ public final class AntiEsp {
 		return h * 1_000_003L ^ Double.doubleToLongBits(b.getMaxZ());
 	}
 
-	private static boolean entityLos(LineOfSight.Origins o, CaveMap occ, BoundingBox b, Entity target, int fine) {
+	/**
+	 * Is all the air this is in still hidden from the player (stone on their side)? Then there's nothing of it to see, and
+	 * no need to look. Most of what lives underground is in caves nobody nearby has seen.
+	 */
+	private static boolean inTheDark(Viewer v, CaveMap m, BoundingBox b) {
+		if (v.caves.covered.isEmpty()) return false;
+		int x0 = Keys.floor(b.getMinX()), y0 = Keys.floor(b.getMinY()), z0 = Keys.floor(b.getMinZ());
+		int x1 = Keys.floor(b.getMaxX()), y1 = Keys.floor(b.getMaxY()), z1 = Keys.floor(b.getMaxZ());
+		if ((x1 - x0 + 1L) * (y1 - y0 + 1L) * (z1 - z0 + 1L) > 1000) return false;
+		boolean any = false;
+		for (int y = y0; y <= y1; y++) {
+			for (int z = z0; z <= z1; z++) {
+				for (int x = x0; x <= x1; x++) {
+					if (!m.open(x, y, z)) continue;
+					if (!Caves.covered(v.caves, m.minSection, x, y, z)) return false;
+					any = true;
+				}
+			}
+		}
+		return any;
+	}
+
+	private static boolean entityLos(Viewer v, LineOfSight.Origins o, CaveMap occ, BoundingBox b, Entity target, int fine) {
 		checks++;
 		double d = LineOfSight.distanceToBox(o.eyeX(), o.eyeY(), o.eyeZ(), b.getMinX(), b.getMinY(), b.getMinZ(), b.getMaxX(), b.getMaxY(), b.getMaxZ());
 		if (d <= config.alwaysVisibleDistance) return true;
@@ -1009,7 +1163,8 @@ public final class AntiEsp {
 			for (Entity m : group) player |= m instanceof Player;
 		}
 		int all = d <= (player ? 48 : 32) ? o.count : o.main;
-		if (LineOfSight.canSeeBox(o, occ, b.getMinX(), b.getMinY(), b.getMinZ(), b.getMaxX(), b.getMaxY(), b.getMaxZ(), all, fine == 0 ? 0 : fine == 2 && player ? all : o.main)) return true;
+		if (!inTheDark(v, occ, b)
+				&& LineOfSight.canSeeBox(o, occ, b.getMinX(), b.getMinY(), b.getMinZ(), b.getMaxX(), b.getMaxY(), b.getMaxZ(), all, fine == 0 ? 0 : fine == 2 && player ? all : o.main)) return true;
 		if (group == null) return tagInSight(o, occ, target, d, all);
 		// Riding together: the same look for each of them, or a player would be shown without what they ride.
 		for (Entity m : group) if (tagInSight(o, occ, m, d, all)) return true;
@@ -1043,7 +1198,7 @@ public final class AntiEsp {
 			skips++;
 			return pair.lastResult || sameAir(p, target, occ) || sameAirItem(p, pair, target, occ);
 		}
-		boolean r = entityLos(o, occ, box, target, fine);
+		boolean r = entityLos(v, o, occ, box, target, fine);
 		pair.sig = sig;
 		pair.lastFine = fine;
 		pair.checkedAt = tick;
@@ -1155,6 +1310,7 @@ public final class AntiEsp {
 		PacketHandler.setState(v, e.getEntityId(), Viewer.VISIBLE);
 		v.shownUuids.add(e.getUniqueId());
 		v.hiddenUuids.remove(e.getUniqueId());
+		chunksFirst(v);
 		try {
 			p.showEntity(pl, e);
 		} catch (Throwable t) {
@@ -1327,6 +1483,7 @@ public final class AntiEsp {
 		v.shownUuids.add(e.getUniqueId());
 		v.retrack.put(e.getEntityId(), until);
 		if (e instanceof Player) v.retrackInfo.put(e.getUniqueId(), until);
+		chunksFirst(v);
 		try {
 			p.hideEntity(pl, e);
 			p.showEntity(pl, e);
@@ -1340,7 +1497,8 @@ public final class AntiEsp {
 	private static void release(Viewer v, int id, java.util.Queue<Object> held) {
 		User u = v.user;
 		if (u == null) return;
-		ChannelHelper.runInEventLoop(u.getChannel(), () -> {
+		chunksFirst(v);
+		inLoop(u, () -> {
 			try {
 				if (v.held.get(id) != held) return;
 				PacketHandler.setState(v, id, Viewer.VISIBLE);
@@ -1790,12 +1948,7 @@ public final class AntiEsp {
 			send(v, p, new WrapperPlayServerBlockChange(new Vector3i((sx << 4) + (r >> 8 & 15), (sy << 4) + (r & 15), (sz << 4) + (r >> 4 & 15)), ids[0]));
 			return;
 		}
-		WrapperPlayServerMultiBlockChange.EncodedBlock[] blocks = new WrapperPlayServerMultiBlockChange.EncodedBlock[n];
-		for (int i = 0; i < n; i++) {
-			short r = where[i];
-			blocks[i] = new WrapperPlayServerMultiBlockChange.EncodedBlock(ids[i], r >> 8 & 15, r & 15, r >> 4 & 15);
-		}
-		send(v, p, new WrapperPlayServerMultiBlockChange(new Vector3i(sx, sy, sz), true, blocks));
+		send(v, new Blocks(sx, sy, sz, where, ids, n));
 	}
 
 	/** What to send for a cave block being revealed: the real block, unless it's a chest etc. the player can't see yet. */
@@ -1836,95 +1989,38 @@ public final class AntiEsp {
 
 	// ---------------------------------------------------------------- chunks
 
-	/** True when every id in the section's palette passes the test (false for the global palette: not known). */
-	private static boolean paletteAll(BaseChunk sec, java.util.function.IntPredicate test) {
-		if (!(sec instanceof Chunk_v1_18 c)) return false;
-		DataPalette dp = c.getChunkData();
-		Palette pal = dp == null ? null : dp.palette;
-		if (pal == null || pal instanceof GlobalPalette) return false;
-		for (int i = 0; i < pal.size(); i++) if (!test.test(pal.idToState(i))) return false;
-		return true;
-	}
-
-	/** See-through blocks of a section. Never null (Bits.FULL / Bits.EMPTY for the plain cases). */
-	private static long[] seeBits(@Nullable BaseChunk sec) {
-		if (sec == null || sec.isEmpty()) return Bits.FULL;
-		if (paletteAll(sec, BlockTable::seeThrough)) return Bits.FULL;
-		if (paletteAll(sec, id -> !BlockTable.seeThrough(id))) return Bits.EMPTY;
-		long[] b = new long[Bits.WORDS];
-		boolean any = false, all = true;
-		for (int y = 0; y < 16; y++) {
-			for (int z = 0; z < 16; z++) {
-				for (int x = 0; x < 16; x++) {
-					if (BlockTable.seeThrough(sec.getBlockId(x, y, z))) {
-						Bits.set(b, Bits.index(x, y, z));
-						any = true;
-					} else {
-						all = false;
-					}
-				}
-			}
-		}
-		return all ? Bits.FULL : any ? b : Bits.EMPTY;
-	}
-
-	/** A chunk for this player: learn what it looks like, then swap out what they mustn't have, and send it. */
-	private static void chunk(Viewer v, Player p, CaveMap m, boolean ex, WrapperPlayServerChunkData w) {
-		Column col = w.getColumn();
+	/** A chunk for this player: learn what it looks like, decide what they mustn't have of it, and send the rest. */
+	private static void chunk(Viewer v, Player p, CaveMap m, boolean ex, Viewer.ChunkIn in) {
+		Column col = in.chunk().getColumn();
 		int cx = col.getX(), cz = col.getZ();
 		long key = Keys.chunk(cx, cz);
-		BaseChunk[] secs = col.getChunks();
-		long[][] see = new long[m.sectionCount][];
-		for (int s = 0; s < m.sectionCount; s++) see[s] = seeBits(s < secs.length ? secs[s] : null);
+		long[][] see = in.see();
+		if (see.length != m.sectionCount) {
+			see = java.util.Arrays.copyOf(see, m.sectionCount);
+			for (int s = in.see().length; s < see.length; s++) see[s] = Bits.FULL;
+		}
 		if (v.sentChunks.add(key)) m.watch(key);
 		m.chunkSent(key, see);
 		v.clearChunk(key);
 
 		long[][] covered = Caves.cover(v, m, key, ex);
-		boolean hide = config.hideBlocks && !ex;
 		// Chests and the like the player can't see: swapped out (worked out on the real blocks, before the cover).
-		LongArrayList fakes = null;
-		if (hide) {
-			for (int s = 0; s < secs.length && s < m.sectionCount; s++) {
-				BaseChunk sec = secs[s];
-				if (sec == null || sec.isEmpty() || paletteAll(sec, id -> !BlockTable.hideable(id))) continue;
-				if (covered != null && covered[s] == Bits.FULL) continue;
-				int baseY = (m.minSection + s) << 4;
-				for (int y = 0; y < 16; y++) {
-					for (int z = 0; z < 16; z++) {
-						for (int x = 0; x < 16; x++) {
-							int id = sec.getBlockId(x, y, z);
-							if (!BlockTable.hideable(id)) continue;
-							if (covered != null && Bits.get(covered[s], Bits.index(x, y, z))) continue;
-							int wx = (cx << 4) + x, wy = baseY + y, wz = (cz << 4) + z;
-							if (canSeeBlock(v, p, m, wx, wy, wz, id)) continue;
-							int fake = fakeFor(secs, x, s, y, z, id);
-							if (fakes == null) fakes = new LongArrayList();
-							fakes.add((long) s << 40 | (long) Bits.index(x, y, z) << 24 | fake);
-							v.addBlock(Keys.pos(wx, wy, wz), key, tick + blockInterval(p, wx, wy, wz), id);
-						}
-					}
-				}
+		LongArrayList swaps = null, hide = in.hide();
+		if (config.hideBlocks && !ex) {
+			for (int k = 0; k < hide.size(); k++) {
+				long h = hide.getLong(k);
+				int s = (int) (h >>> 44), i = (int) (h >>> 32) & 4095, id = (int) h, x = i & 15, y = i >> 8, z = i >> 4 & 15;
+				if (s >= m.sectionCount || covered != null && Bits.get(covered[s], i)) continue;
+				int wx = (cx << 4) + x, wy = ((m.minSection + s) << 4) + y, wz = (cz << 4) + z;
+				if (canSeeBlock(v, p, m, wx, wy, wz, id)) continue;
+				if (swaps == null) swaps = new LongArrayList();
+				swaps.add((long) s << 44 | (long) i << 32 | fakeFor(col.getChunks(), x, s, y, z, id));
+				v.addBlock(Keys.pos(wx, wy, wz), key, tick + blockInterval(p, wx, wy, wz), id);
 			}
-		}
-		// Hidden caves and ground: sent as fill.
-		if (covered != null) {
-			for (int s = 0; s < covered.length && s < secs.length; s++) {
-				if (covered[s] != null && secs[s] != null) secs[s] = Caves.coverSection(secs[s], covered[s], Caves.fill(m, (m.minSection + s) << 4));
-			}
-		}
-		if (fakes != null) {
-			for (int k = 0; k < fakes.size(); k++) {
-				long f = fakes.getLong(k);
-				int s = (int) (f >>> 40), i = (int) (f >>> 24 & 0xFFFF), id = (int) (f & 0xFFFFFF);
-				secs[s].set(i & 15, i >> 8, (i >> 4) & 15, id);
-			}
-			lowerHeights(col, secs, fakes);
 		}
 		// Block entities of hidden blocks: kept back until they're shown.
-		TileEntity[] tiles = col.getTileEntities();
-		Column out = col;
-		if (tiles != null && tiles.length > 0 && (covered != null || fakes != null)) {
+		TileEntity[] tiles = col.getTileEntities(), left = null;
+		if (tiles != null && tiles.length > 0 && (covered != null || swaps != null)) {
 			List<TileEntity> keep = new ArrayList<>(tiles.length);
 			for (TileEntity te : tiles) {
 				int x = te.getX(), y = te.getY(), z = te.getZ();
@@ -1939,40 +2035,10 @@ public final class AntiEsp {
 					keep.add(te);
 				}
 			}
-			if (keep.size() != tiles.length) {
-				TileEntity[] kept = keep.toArray(new TileEntity[0]);
-				out = col.getHeightmaps() != null
-						? new Column(cx, cz, col.isFullChunk(), secs, kept, col.getHeightmaps())
-						: new Column(cx, cz, col.isFullChunk(), secs, kept, col.getHeightMaps());
-			}
+			if (keep.size() != tiles.length) left = keep.toArray(new TileEntity[0]);
 		}
-		if (covered != null && w.getLightData() != null) Caves.maskLight(w.getLightData(), covered);
-		send(v, p, new WrapperPlayServerChunkData(out, w.getLightData(), w.isIgnoreOldData()));
-	}
-
-	/** The height maps that come with a chunk still count a chest that was swapped for air: brought down to what's sent. */
-	private static void lowerHeights(Column col, BaseChunk[] secs, LongArrayList fakes) {
-		java.util.Map<String, long[]> maps = new java.util.HashMap<>();
-		if (col.getHeightmaps() != null) {
-			for (var e : col.getHeightmaps().entrySet()) maps.put(e.getKey().getSerializationKey(), e.getValue());
-		} else if (col.getHeightMaps() != null) {
-			for (var e : col.getHeightMaps().getTags().entrySet()) {
-				if (e.getValue() instanceof com.github.retrooper.packetevents.protocol.nbt.NBTLongArray a) maps.put(e.getKey(), a.getValue());
-			}
-		}
-		int bits = 32 - Integer.numberOfLeadingZeros(secs.length * 16), per = 64 / bits;
-		long mask = (1L << bits) - 1;
-		for (var e : maps.entrySet()) {
-			long[] data = e.getValue();
-			if (data == null || data.length != (256 + per - 1) / per) continue;
-			boolean surface = e.getKey().startsWith("WORLD_SURFACE"), leaves = !e.getKey().endsWith("NO_LEAVES");
-			for (int k = 0; k < fakes.size(); k++) {
-				int i = (int) (fakes.getLong(k) >>> 24 & 0xFFFF), x = i & 15, z = i >> 4 & 15, cell = z << 4 | x, shift = cell % per * bits;
-				int h = (int) (data[cell / per] >>> shift & mask), was = h;
-				while (h > 0 && !BlockTable.counts(secs[h - 1 >> 4] == null ? BlockTable.AIR : secs[h - 1 >> 4].getBlockId(x, h - 1 & 15, z), surface, leaves)) h--;
-				if (h != was) data[cell / per] = data[cell / per] & ~(mask << shift) | (long) h << shift;
-			}
-		}
+		send(v, new ChunkOut(in.chunk(), m, covered == null ? null : covered.clone(), swaps, left));
+		v.outChunk = true;
 	}
 
 	// ---------------------------------------------------------------- sounds

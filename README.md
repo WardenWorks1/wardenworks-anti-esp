@@ -7,6 +7,8 @@ Grab a jar from [Releases](../../releases):
 - **Forge** (1.21.11 or 1.21.1): pick the jar for your version.
 - **NeoForge** (1.21.11 or 1.21.1): pick the jar for your version.
 
+0.1.14 is only for the plugin. The Fabric, Forge and NeoForge jars are in [0.1.13](../../releases/tag/v0.1.13).
+
 On Paper or Purpur, turn off the built-in anti-xray (`anticheat.anti-xray.enabled: false` in the world config) or the two will fight over chunks.
 
 It's still a beta. We test it with fake players that write down every packet they get. That's been done on every Fabric build, NeoForge, Forge 1.21.11 and Paper 1.21.11. The Forge 1.21.1 build only got compiled for this version, and Spigot and older Paper versions haven't been tested much. If something breaks, open an issue.
@@ -45,6 +47,8 @@ Every option has a comment in the file.
 ## Performance
 
 It gets 3 ms per tick by default and pushes anything left over to the next tick. In our load test on the mod versions, 30 players walking around in a maze with 300 mobs added 1.5 to 5 ms per tick, depending on how busy the PC was. If that's too much, lower `tickBudgetMs` in the config, things just take a bit longer to show up then.
+
+The plugin got a lot lighter in 0.1.14. With 16 players moving around, mostly in caves, it took 1.2 ms per tick in our test. 0.1.13 took 7.4 ms in the same one. It works out what you can see in caves on threads of its own now, so the server doesn't wait for that.
 
 ## Stats
 

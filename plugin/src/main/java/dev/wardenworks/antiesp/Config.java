@@ -63,12 +63,9 @@ public final class Config {
 	public boolean hideCaves = true;
 	public List<String> caveWorlds = new ArrayList<>(DEFAULT_CAVE_WORLDS);
 	public int caveOpenDepth = 8;
-	public int caveEntranceDistance = 16;
 	public int caveRevealDistance = 0;
 	public int caveSightMargin = 3;
 	public int caveRevealGroup = 12;
-	public int caveFloodRadius = 64;
-	public int caveFloodMaxBlocks = 100000;
 	public double alwaysVisibleDistance = 4.0;
 	public double blockAlwaysVisibleDistance = 5.0;
 	public int hideDelayTicks = 20;
@@ -141,12 +138,9 @@ public final class Config {
 		if (configVersion < 2 && caveWorlds.equals(List.of("minecraft:overworld"))) caveWorlds = new ArrayList<>(DEFAULT_CAVE_WORLDS);
 		configVersion = VERSION;
 		caveOpenDepth = (int) clamp(caveOpenDepth, 2, 12);
-		caveEntranceDistance = (int) clamp(caveEntranceDistance, 0, 48);
 		caveRevealDistance = (int) clamp(caveRevealDistance, 0, 8);
 		caveSightMargin = (int) clamp(caveSightMargin, 0, 6);
 		caveRevealGroup = (int) clamp(caveRevealGroup, 0, 32);
-		caveFloodRadius = (int) clamp(caveFloodRadius, 16, 128);
-		caveFloodMaxBlocks = (int) clamp(caveFloodMaxBlocks, 1000, 1_000_000);
 		if (bypassPermission == null || bypassPermission.isBlank()) bypassPermission = "wardenworks.antiesp.bypass";
 		if (statsUrl == null) statsUrl = "";
 		// Made once and kept, so one server counts as one server. Random: it says nothing about the server.
@@ -220,8 +214,6 @@ public final class Config {
 				  "caveWorlds": %s,
 				  // Air this many blocks from the open sky counts as open (cave mouths, overhangs, under trees).
 				  "caveOpenDepth": %d,
-				  // Cave entrances this close to you are looked into, so you can see in from outside.
-				  "caveEntranceDistance": %d,
 				  // Extra blocks around you that are always real. 0 = only what you can see (best against x-ray).
 				  "caveRevealDistance": %d,
 				  // Close by (24 blocks), blocks touching air you can see are sent too, plus this many blocks of the
@@ -231,9 +223,6 @@ public final class Config {
 				  // Caves load in patches this big (in blocks) instead of block by block: once you see part of a cave,
 				  // the rest of that cave inside the patch loads with it. 0 = block by block.
 				  "caveRevealGroup": %d,
-				  // How far (in blocks) you can see into hidden caves, and the most blocks checked per look.
-				  "caveFloodRadius": %d,
-				  "caveFloodMaxBlocks": %d,
 
 				  // Things closer than this (in blocks) are always shown.
 				  "alwaysVisibleDistance": %s,
@@ -278,7 +267,8 @@ public final class Config {
 				  // Locator bar: hidden players only show their rough direction, never their exact position.
 				  "protectLocatorBar": %s,
 
-				  // Most time (in ms) the mod may use each tick. If it runs out, it carries on next tick.
+				  // Most time (in ms) the plugin may use of each server tick. If it runs out, it carries on next tick.
+				  // What players can see of caves is worked out next to the server, on threads of its own.
 				  "tickBudgetMs": %s,
 
 				  // Worlds where nothing is hidden, for example "minecraft:the_end" (or the world's folder name).
@@ -297,7 +287,7 @@ public final class Config {
 				}
 				""".formatted(enabled, hide.players, hide.mobs, hide.armorStands, hide.itemFrames, hide.minecarts,
 				hide.boats, hide.droppedItems, hide.projectiles, hide.other, hideBlocks, list(hiddenBlocks, "  "), hideCaves, list(caveWorlds, "  "),
-				caveOpenDepth, caveEntranceDistance, caveRevealDistance, caveSightMargin, caveRevealGroup, caveFloodRadius, caveFloodMaxBlocks, num(alwaysVisibleDistance),
+				caveOpenDepth, caveRevealDistance, caveSightMargin, caveRevealGroup, num(alwaysVisibleDistance),
 				num(blockAlwaysVisibleDistance), hideDelayTicks, showTeammates, num(teammateMinutes), num(teammateDistance), num(sameAirDistance), showGlowing, combatShowTicks,
 				thirdPersonCameras, predictMovement, num(entityPadding), spoofHealth, stripEquipment, fuzzSounds,
 				soundGrid, protectLocatorBar, num(tickBudgetMs), list(disabledWorlds, "  "), GSON.toJson(bypassPermission),

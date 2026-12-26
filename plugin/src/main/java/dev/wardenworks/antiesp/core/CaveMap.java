@@ -1,11 +1,12 @@
 package dev.wardenworks.antiesp.core;
 
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
-import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
 import it.unimi.dsi.fastutil.longs.LongLinkedOpenHashSet;
+import java.lang.invoke.VarHandle;
 import java.util.Arrays;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -20,19 +21,41 @@ import org.jetbrains.annotations.Nullable;
  * block of a column, but a narrow hole only counts as sky near its top. The Nether has a roof and the End has nothing
  * under its islands: in those, any big space is what the sky is elsewhere.
  *
- * Only touched under AntiEsp.LOCK.
+ * Changed under AntiEsp.LOCK only. The look threads (see Looks) read the known chunks without it: what they get is at most
+ * a moment old, and whatever changed since is looked at again anyway.
  */
 public final class CaveMap implements dev.wardenworks.antiesp.los.Raycast.Occluder {
-	/** Result for one chunk. */
+	/** Result for one chunk. Never changed once it's made. */
 	static final class ChunkCaves {
 		/** Per section: hidden blocks. null = none, Bits.FULL = all. */
 		final long[][] hideable;
 		/** Entrance blocks (packed positions). */
 		final long[] entrances;
+		/** Blocks below this y make no difference to the answer. */
+		final int low;
 
-		ChunkCaves(long[][] hideable, long[] entrances) {
+		ChunkCaves(long[][] hideable, long[] entrances, int low) {
 			this.hideable = hideable;
 			this.entrances = entrances;
+			this.low = low;
+		}
+	}
+
+	/** One known chunk. */
+	static final class Known {
+		/** Per section: see-through blocks. Never null (Bits.FULL and Bits.EMPTY for the plain cases). */
+		final long[][] see;
+		/** Its hidden blocks as last worked out. null = not yet. */
+		volatile @Nullable ChunkCaves caves;
+		/** y just above the highest solid block of each column (z << 4 | x). null = not worked out yet. */
+		short @Nullable [] tops;
+		/** How many of the 8 chunks around it are known. */
+		int around;
+		final long key;
+
+		Known(long key, long[][] see) {
+			this.key = key;
+			this.see = see;
 		}
 	}
 
@@ -51,11 +74,12 @@ public final class CaveMap implements dev.wardenworks.antiesp.los.Raycast.Occlud
 	int k;
 	/** Highest y any chunk worked out so far has hidden blocks at (only goes up): nothing hidden is above it. */
 	int topHidden = Integer.MIN_VALUE;
-	final Long2ObjectOpenHashMap<ChunkCaves> chunks = new Long2ObjectOpenHashMap<>();
-	/** Per chunk: y just above the highest solid block of each column (z << 4 | x). */
-	private final Long2ObjectOpenHashMap<short[]> tops = new Long2ObjectOpenHashMap<>();
-	/** Per known chunk, per section: see-through blocks. A chunk is "loaded" when it's in here. */
-	private final Long2ObjectOpenHashMap<long[][]> see = new Long2ObjectOpenHashMap<>();
+	/** Every known chunk (a chunk is known as long as someone has it), by its key times MIX. */
+	private final ConcurrentHashMap<Long, Known> chunks = new ConcurrentHashMap<>();
+	/** The plain keys of chunks around one spot nearly all end up in the same few places of a hash table. */
+	private static final long MIX = 0x9E3779B97F4A7C15L;
+	/** The ones the tick asked for last, by where they are: chunks within 64 of each other never share a place. */
+	private final Known[] recent = new Known[64 * 64];
 	/** How many players have each chunk. At 0 it's forgotten (changes to it can't be seen any more). */
 	private final Long2IntOpenHashMap watchers = new Long2IntOpenHashMap();
 	/** Chunks whose saved answer may be out of date. */
@@ -72,8 +96,6 @@ public final class CaveMap implements dev.wardenworks.antiesp.los.Raycast.Occlud
 	private int[] colTop = new int[0], realTop = new int[0];
 	private byte[] depth = new byte[0];
 	private int[] queue = new int[0];
-
-	boolean lazy;
 
 	CaveMap(UUID world, String worldKey, String worldName, int environment, int minY, int maxY, int k) {
 		this.world = world;
@@ -104,84 +126,134 @@ public final class CaveMap implements dev.wardenworks.antiesp.los.Raycast.Occlud
 	static final int HOLE_REACH = 4;
 
 	boolean known(int cx, int cz) {
-		return see.containsKey(Keys.chunk(cx, cz));
+		return find(cx, cz) != null;
 	}
 
 	boolean known(long key) {
-		return see.containsKey(key);
+		return find(key) != null;
+	}
+
+	/** What's known of a chunk, for any thread. */
+	@Nullable Known chunk(long key) {
+		return chunks.get(key * MIX);
+	}
+
+	Iterable<Known> chunks() {
+		return chunks.values();
+	}
+
+	private static int place(int cx, int cz) {
+		return (cx & 63) << 6 | cz & 63;
+	}
+
+	/** The same, quicker, but only under AntiEsp.LOCK. */
+	private @Nullable Known find(int cx, int cz) {
+		int i = place(cx, cz);
+		long key = Keys.chunk(cx, cz);
+		Known k = recent[i];
+		if (k != null && k.key == key) return k;
+		k = chunk(key);
+		if (k != null) recent[i] = k;
+		return k;
+	}
+
+	private @Nullable Known find(long key) {
+		return find(Keys.cx(key), Keys.cz(key));
 	}
 
 	// ---------------------------------------------------------------- what the world looks like
 
 	/** See-through bits of one section, or null when the chunk isn't known. */
 	long @Nullable [] see(int cx, int cz, int s) {
-		long[][] a = see.get(Keys.chunk(cx, cz));
-		return a == null || s < 0 || s >= a.length ? null : a[s];
+		Known k = find(cx, cz);
+		return k == null || s < 0 || s >= k.see.length ? null : k.see[s];
+	}
+
+	/** The sections asked about last, by where they are: lines go through the same few over and over. Until something changes. */
+	private final long[] atKeys = new long[16 * 16 * 4];
+	private final long[][] at = new long[16 * 16 * 4][];
+	private int atVersion = -1;
+
+	/** The same as see(). Under AntiEsp.LOCK. */
+	long @Nullable [] section(int sx, int sy, int sz) {
+		if (atVersion != version) {
+			atVersion = version;
+			Arrays.fill(atKeys, Long.MIN_VALUE);
+		}
+		int i = (sx & 15) << 6 | (sz & 15) << 2 | sy & 3;
+		long key = Keys.section(sx, sy, sz);
+		if (atKeys[i] == key) return at[i];
+		atKeys[i] = key;
+		return at[i] = see(sx, sz, sy - minSection);
 	}
 
 	/** True when the block lets light through (unknown chunks and outside the world count as see-through). */
 	public boolean seeThroughAt(int x, int y, int z) {
-		if (y < minY || y > maxY) return true;
-		long[] b = see(x >> 4, z >> 4, (y >> 4) - minSection);
-		return b == null || Bits.get(b, Bits.index(x, y, z));
+		return !occludes(x, y, z);
 	}
 
 	/** For entity and chest sight lines: solid blocks of known chunks block sight. */
 	@Override
 	public boolean occludes(int x, int y, int z) {
 		if (y < minY || y > maxY) return false;
-		long[] b = see(x >> 4, z >> 4, (y >> 4) - minSection);
-		return b != null && !Bits.get(b, Bits.index(x, y, z));
+		long[] b = section(x >> 4, y >> 4, z >> 4);
+		int i = Bits.index(x, y, z);
+		return b != null && (b[i >> 6] & 1L << i) == 0;
+	}
+
+	@Override
+	public boolean clear(double ox, double oy, double oz, double tx, double ty, double tz) {
+		return CaveSight.clear(this, ox, oy, oz, tx, ty, tz, true);
+	}
+
+	/** Can light pass this block? Outside the world counts as open, chunks that aren't known as solid. */
+	boolean open(int x, int y, int z) {
+		return y < minY || y > maxY || Bits.get(section(x >> 4, y >> 4, z >> 4), Bits.index(x, y, z));
+	}
+
+	boolean hidden(int x, int y, int z) {
+		if (y < minY || y > maxY) return false;
+		ChunkCaves c = get(Keys.chunk(x >> 4, z >> 4));
+		return c != null && Bits.get(c.hideable[(y >> 4) - minSection], Bits.index(x, y, z));
 	}
 
 	// ---------------------------------------------------------------- cached answers
 
-	ChunkCaves get(long key) {
-		ChunkCaves c = chunks.get(key);
-		if (c == null || (!lazy && dirty.contains(key))) {
+	/** The hidden blocks of this chunk, worked out now if need be. null when the chunk isn't known. */
+	@Nullable ChunkCaves get(long key) {
+		Known k = find(key);
+		if (k == null) return null;
+		ChunkCaves c = k.caves;
+		if (c == null || !dirty.isEmpty() && dirty.contains(key)) {
 			ChunkCaves old = c;
 			c = classify(key);
 			if (old != null) version++;
-			chunks.put(key, c);
+			k.caves = c;
 			dirty.remove(key);
 			if (old != null) Caves.changed(this, key, old, c);
 		}
 		return c;
 	}
 
-	/** The chunk's answer if it's known, else null. */
-	@Nullable ChunkCaves get(int cx, int cz) {
-		long key = Keys.chunk(cx, cz);
-		return see.containsKey(key) ? get(key) : null;
-	}
-
-	long memoryBytes(java.util.Set<long[]> seen) {
-		long b = 0;
-		for (ChunkCaves c : chunks.values()) {
-			b += 64 + 8L * c.hideable.length + 8L * c.entrances.length;
-			for (long[] x : c.hideable) if (x != null && seen.add(x)) b += 16 + 8L * x.length;
-		}
-		b += (long) tops.size() * (48 + 16 + 2 * 256);
-		for (long[][] secs : see.values()) {
-			b += 48 + 8L * secs.length;
-			for (long[] x : secs) if (x != null && seen.add(x)) b += 16 + 8L * x.length;
-		}
-		return b;
+	/** Nobody needs this chunk's answer any more: worked out again when someone does. */
+	void drop(long key) {
+		dirty.remove(key);
+		Known k = find(key);
+		if (k != null) k.caves = null;
 	}
 
 	int knownChunks() {
-		return see.size();
+		return chunks.size();
 	}
 
-	short[] tops(long key) {
-		short[] t = tops.get(key);
+	private short[] tops(Known k) {
+		short[] t = k.tops;
 		if (t == null) {
-			long[][] secs = see.get(key);
 			t = new short[256];
 			for (int z = 0; z < 16; z++) {
-				for (int x = 0; x < 16; x++) t[z << 4 | x] = (short) scanTop(secs, x, maxY, z);
+				for (int x = 0; x < 16; x++) t[z << 4 | x] = (short) scanTop(k.see, x, maxY, z);
 			}
-			tops.put(key, t);
+			k.tops = t;
 		}
 		return t;
 	}
@@ -205,18 +277,41 @@ public final class CaveMap implements dev.wardenworks.antiesp.los.Raycast.Occlud
 
 	/**
 	 * A chunk packet went out: this is what the chunk looks like now. Returns true when it differs from what was known.
+	 *
+	 * The answer of a chunk depends on the ones around it, so it's worked out again when they come. Only once they're all
+	 * there though: the client doesn't draw a chunk before that either (what's not known counts as solid ground until then,
+	 * so nothing is shown by mistake).
 	 */
 	boolean chunkSent(long key, long[][] newSee) {
-		long[][] old = see.get(key);
-		if (old != null && Arrays.deepEquals(old, newSee)) return false;
+		Known old = find(key);
+		if (old != null && Arrays.deepEquals(old.see, newSee)) return false;
+		int cx = Keys.cx(key), cz = Keys.cz(key);
 		version++;
-		changes.mark(Keys.cx(key), Keys.cz(key), AntiEsp.now()); // sight answers from before don't count any more
-		see.put(key, newSee);
-		tops.remove(key);
-		chunks.remove(key);
-		dirty.remove(key);
+		changes.mark(cx, cz, AntiEsp.now()); // sight answers from before don't count any more
+		Known k = new Known(key, newSee);
 		later.remove(key);
-		markAround(Keys.cx(key), Keys.cz(key), false);
+		if (old != null) {
+			k.around = old.around;
+			// Someone may have it already: worked out again, and what's open to everyone now is sent (see get).
+			k.caves = old.caves;
+			if (old.caves != null) dirty.add(key);
+		}
+		chunks.put(key * MIX, k);
+		recent[place(cx, cz)] = k;
+		for (int i = 0; i < 9; i++) {
+			if (i == 4) continue;
+			long nk = Keys.chunk(cx + i % 3 - 1, cz + i / 3 - 1);
+			Known n = find(nk);
+			if (n == null) continue;
+			if (old == null) {
+				n.around++;
+				k.around++;
+			}
+			if (n.around == 8 && n.caves != null) {
+				dirty.add(nk);
+				later.remove(nk);
+			}
+		}
 		return true;
 	}
 
@@ -228,82 +323,68 @@ public final class CaveMap implements dev.wardenworks.antiesp.los.Raycast.Occlud
 		int n = watchers.addTo(key, -1) - 1;
 		if (n > 0) return;
 		watchers.remove(key);
-		// Nobody gets this chunk now, so its changes can't be followed: forget it.
+		// Nobody gets this chunk now, so its changes can't be followed: forget it. (The ones around it keep their answer.)
 		version++;
-		see.remove(key);
-		tops.remove(key);
-		chunks.remove(key);
 		dirty.remove(key);
 		later.remove(key);
-		markAround(Keys.cx(key), Keys.cz(key), true);
+		int at = place(Keys.cx(key), Keys.cz(key));
+		if (recent[at] != null && recent[at].key == key) recent[at] = null;
+		if (chunks.remove(key * MIX) == null) return;
+		for (int i = 0; i < 9; i++) {
+			Known k = i == 4 ? null : find(Keys.cx(key) + i % 3 - 1, Keys.cz(key) + i / 3 - 1);
+			if (k != null) k.around--;
+		}
 	}
 
 	/** A block update went out. Returns true when the block turned see-through or solid. */
 	boolean blockSent(int x, int y, int z, boolean open) {
 		if (y < minY || y > maxY) return false;
-		long key = Keys.chunk(x >> 4, z >> 4);
-		long[][] arr = see.get(key);
-		if (arr == null) return false;
-		int s = (y >> 4) - minSection;
-		long[] b = arr[s];
-		int i = Bits.index(x, y, z);
-		if (Bits.get(b, i) == open) return false;
+		Known k = find(x >> 4, z >> 4);
+		if (k == null) return false;
+		if (Bits.get(k.see[(y >> 4) - minSection], Bits.index(x, y, z)) == open) return false;
 		changes.mark(x >> 4, z >> 4, AntiEsp.now());
-		flip(x, y, z, open);
+		flip(k, x, y, z, open);
 		return true;
 	}
 
 	/** A block turned from solid to see-through or back. */
-	private void flip(int x, int y, int z, boolean open) {
-		int cx = x >> 4, cz = z >> 4;
-		long key = Keys.chunk(cx, cz);
-		int s = (y >> 4) - minSection;
-		long[][] arr = see.get(key);
-		if (arr != null && s >= 0 && s < arr.length && arr[s] != null) {
-			long[] b = arr[s];
-			int i = Bits.index(x, y, z);
-			if (b == Bits.FULL || b == Bits.EMPTY) b = b.clone();
-			if (open) Bits.set(b, i);
-			else Bits.clear(b, i);
-			arr[s] = b;
+	private void flip(Known k, int x, int y, int z, boolean open) {
+		int s = (y >> 4) - minSection, i = Bits.index(x, y, z);
+		long[] b = k.see[s];
+		if (b == Bits.FULL || b == Bits.EMPTY) {
+			b = b.clone();
+			VarHandle.releaseFence(); // the look threads mustn't find an array that isn't filled in yet
+			k.see[s] = b;
 		}
-		short[] t = tops.get(key);
+		if (open) Bits.set(b, i);
+		else Bits.clear(b, i);
+		short[] t = k.tops;
 		if (t != null) {
 			int ci = (z & 15) << 4 | (x & 15);
-			if (!open && y >= t[ci]) {
-				t[ci] = (short) (y + 1);
-			} else if (open && y == t[ci] - 1 && arr != null) {
-				t[ci] = (short) scanTop(arr, x, y - 1, z);
-			}
+			if (!open && y >= t[ci]) t[ci] = (short) (y + 1);
+			else if (open && y == t[ci] - 1) t[ci] = (short) scanTop(k.see, x, y - 1, z);
 		}
 		version++;
 		long p = Keys.pos(x, y, z);
 		flips.add(p);
 		flipOpen.add(open);
 		if (open) opening.add(p);
-		markAround(cx, cz, true);
+		markAround(x, y, z);
 	}
 
-	/** A block changed (or a chunk came or went): the chunks around it have to be worked out again. */
-	private void markAround(int cx, int cz, boolean canWait) {
-		for (int dx = -1; dx <= 1; dx++) {
-			for (int dz = -1; dz <= 1; dz++) {
-				long key = Keys.chunk(cx + dx, cz + dz);
-				if (!chunks.containsKey(key)) continue;
-				if (bySpace && (canWait || !allAround(cx + dx, cz + dz))) {
-					later.putIfAbsent(key, AntiEsp.now() + LATER);
-				} else {
-					dirty.add(key);
-					later.remove(key);
-				}
+	/** A block changed: the chunks it can make a difference to have to be worked out again. */
+	private void markAround(int x, int y, int z) {
+		int reach = bySpace ? Math.min(16, k + WIDE) : k + 3, lx = x & 15, lz = z & 15;
+		for (int dx = lx < reach ? -1 : 0; dx <= (lx > 15 - reach ? 1 : 0); dx++) {
+			for (int dz = lz < reach ? -1 : 0; dz <= (lz > 15 - reach ? 1 : 0); dz++) {
+				long key = Keys.chunk((x >> 4) + dx, (z >> 4) + dz);
+				Known n = find(key);
+				ChunkCaves c = n == null ? null : n.caves;
+				if (c == null || y < c.low) continue;
+				if (bySpace) later.putIfAbsent(key, AntiEsp.now() + LATER);
+				else dirty.add(key);
 			}
 		}
-	}
-
-	/** Are all the chunks around this one known? Until then its edges aren't final (and the client doesn't draw it). */
-	private boolean allAround(int cx, int cz) {
-		for (int dx = -1; dx <= 1; dx++) for (int dz = -1; dz <= 1; dz++) if (!known(cx + dx, cz + dz)) return false;
-		return true;
 	}
 
 	/** Ticks that can wait, and how many chunks at most get their turn in a tick. */
@@ -321,17 +402,16 @@ public final class CaveMap implements dev.wardenworks.antiesp.los.Raycast.Occlud
 			var e = it.next();
 			if (e.getValue() > AntiEsp.now()) break;
 			it.remove();
-			if (chunks.containsKey((long) e.getKey())) dirty.add((long) e.getKey());
+			Known k = find(e.getKey());
+			if (k != null && k.caves != null) dirty.add((long) e.getKey());
 		}
 	}
 
-	/** Forget all cave answers (config changed). What the world looks like is kept. */
+	/** Config changed: every answer is worked out again. What the world looks like is kept. */
 	void clearAnswers(int newK) {
 		k = newK;
-		chunks.clear();
-		dirty.clear();
 		later.clear();
-		version++;
+		for (Known c : chunks.values()) if (c.caves != null) dirty.add(c.key);
 	}
 
 	// ---------------------------------------------------------------- the work
@@ -351,13 +431,12 @@ public final class CaveMap implements dev.wardenworks.antiesp.los.Raycast.Occlud
 		final int bx0 = (cx << 4) - W, bz0 = (cz << 4) - W;
 
 		long[][][] near = new long[9][][];
-		long[] nearKey = new long[9];
-		for (int dz = -1; dz <= 1; dz++) {
-			for (int dx = -1; dx <= 1; dx++) {
-				long nk = Keys.chunk(cx + dx, cz + dz);
-				nearKey[(dz + 1) * 3 + dx + 1] = nk;
-				near[(dz + 1) * 3 + dx + 1] = see.get(nk);
-			}
+		short[][] nearTops = new short[9][];
+		for (int i = 0; i < 9; i++) {
+			Known c = find(cx + i % 3 - 1, cz + i / 3 - 1);
+			if (c == null) continue;
+			near[i] = c.see;
+			nearTops[i] = tops(c);
 		}
 		if (colTop.length < cols) colTop = new int[cols];
 		if (realTop.length < cols) realTop = new int[cols];
@@ -375,7 +454,7 @@ public final class CaveMap implements dev.wardenworks.antiesp.los.Raycast.Occlud
 					top[ci] = NO_COLUMN;
 					continue;
 				}
-				real[ci] = tops(nearKey[ni])[(wz & 15) << 4 | (wx & 15)];
+				real[ci] = nearTops[ni][(wz & 15) << 4 | (wx & 15)];
 			}
 		}
 		int minTop = Integer.MAX_VALUE, maxTop = Integer.MIN_VALUE;
@@ -565,7 +644,7 @@ public final class CaveMap implements dev.wardenworks.antiesp.los.Raycast.Occlud
 		}
 		Caves.classified++;
 		Caves.classifyNanos += System.nanoTime() - t0;
-		return new ChunkCaves(hideable, entrances.toLongArray());
+		return new ChunkCaves(hideable, entrances.toLongArray(), yLo);
 	}
 
 	/** A space at least this wide and high (in blocks) is a cavern, not a tunnel or a room. */
@@ -584,8 +663,9 @@ public final class CaveMap implements dev.wardenworks.antiesp.los.Raycast.Occlud
 		long[][][] near = new long[9][][];
 		int secs = 0;
 		for (int i = 0; i < 9; i++) {
-			long[][] c = near[i] = see.get(Keys.chunk(cx + i % 3 - 1, cz + i / 3 - 1));
-			if (c == null) continue;
+			Known n = chunks.get(Keys.chunk(cx + i % 3 - 1, cz + i / 3 - 1));
+			if (n == null) continue;
+			long[][] c = near[i] = n.see;
 			for (int s = sectionCount - 1; s >= secs; s--) if (c[s] != Bits.FULL) secs = s + 1;
 		}
 		// Nothing but air above this.
@@ -666,7 +746,7 @@ public final class CaveMap implements dev.wardenworks.antiesp.los.Raycast.Occlud
 		}
 		Caves.classified++;
 		Caves.classifyNanos += System.nanoTime() - t0;
-		return new ChunkCaves(hideable, entrances.toLongArray());
+		return new ChunkCaves(hideable, entrances.toLongArray(), Integer.MIN_VALUE);
 	}
 
 	private void markCore(long[][] marks, int x, int y, int z) {

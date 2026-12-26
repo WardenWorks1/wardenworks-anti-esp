@@ -56,6 +56,13 @@ public final class Viewer {
 	record Pickup(int collector, boolean orb) {
 	}
 
+	/**
+	 * A chunk, and what the network thread worked out about it: the see-through blocks per section, and the blocks we hide
+	 * (chests and the like: s << 44 | place << 32 | id).
+	 */
+	record ChunkIn(com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerChunkData chunk, long[][] see, it.unimi.dsi.fastutil.longs.LongArrayList hide) {
+	}
+
 	/** Entities the client was told to forget. */
 	record Destroyed(int[] ids) {
 	}
@@ -189,6 +196,10 @@ public final class Viewer {
 	final ArrayList<PacketWrapper<?>> shownExtras = new ArrayList<>();
 
 	public long ownPackets;
+	/** What this player gets, in order, until it's handed to the network thread (see AntiEsp.ship). */
+	final ArrayList<Object> out = new ArrayList<>();
+	/** There's a chunk in there. */
+	boolean outChunk;
 
 	boolean wasExempt;
 	long @Nullable [] rehide;

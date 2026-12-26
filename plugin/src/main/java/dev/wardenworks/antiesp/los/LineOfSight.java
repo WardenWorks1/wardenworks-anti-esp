@@ -102,7 +102,7 @@ public final class LineOfSight {
 		for (int k = 0; k < origins; k++) {
 			double ox = o.xyz[k * 3], oy = o.xyz[k * 3 + 1], oz = o.xyz[k * 3 + 2];
 			for (int i = 0; i < n; i++) {
-				if (Raycast.clear(occ, ox, oy, oz, pts[i * 3], pts[i * 3 + 1], pts[i * 3 + 2])) return true;
+				if (occ.clear(ox, oy, oz, pts[i * 3], pts[i * 3 + 1], pts[i * 3 + 2])) return true;
 			}
 		}
 		return false;
@@ -184,13 +184,12 @@ public final class LineOfSight {
 		int nx = steps(maxX - minX), ny = steps(maxY - minY), nz = steps(maxZ - minZ);
 		for (int k = 0; k < fine; k++) {
 			double ox = o.xyz[k * 3], oy = o.xyz[k * 3 + 1], oz = o.xyz[k * 3 + 2];
-			// Sides facing the camera (x and z), then the top or the bottom.
-			if (ox < minX && gridFace(occ, ox, oy, oz, 0, minX, minY, maxY, ny, minZ, maxZ, nz)) return true;
-			if (ox > maxX && gridFace(occ, ox, oy, oz, 0, maxX, minY, maxY, ny, minZ, maxZ, nz)) return true;
-			if (oz < minZ && gridFace(occ, ox, oy, oz, 2, minZ, minY, maxY, ny, minX, maxX, nx)) return true;
-			if (oz > maxZ && gridFace(occ, ox, oy, oz, 2, maxZ, minY, maxY, ny, minX, maxX, nx)) return true;
-			if (oy > maxY && gridFace(occ, ox, oy, oz, 1, maxY, minX, maxX, nx, minZ, maxZ, nz)) return true;
-			if (oy < minY && gridFace(occ, ox, oy, oz, 1, minY, minX, maxX, nx, minZ, maxZ, nz)) return true;
+			// Sides facing the camera (x and z), then the top or the bottom. The edge between two of them only once.
+			int sx = ox < minX ? -1 : ox > maxX ? 1 : 0, sz = oz < minZ ? -1 : oz > maxZ ? 1 : 0;
+			if (sx != 0 && gridFace(occ, ox, oy, oz, 0, sx < 0 ? minX : maxX, minY, maxY, ny, minZ, maxZ, nz, 0, 0)) return true;
+			if (sz != 0 && gridFace(occ, ox, oy, oz, 2, sz < 0 ? minZ : maxZ, minY, maxY, ny, minX, maxX, nx, 0, sx)) return true;
+			if (oy > maxY && gridFace(occ, ox, oy, oz, 1, maxY, minX, maxX, nx, minZ, maxZ, nz, sx, sz)) return true;
+			if (oy < minY && gridFace(occ, ox, oy, oz, 1, minY, minX, maxX, nx, minZ, maxZ, nz, sx, sz)) return true;
 		}
 		return false;
 	}
@@ -206,7 +205,7 @@ public final class LineOfSight {
 				for (int i = -1; i <= 1; i++) {
 					double x = cx + px * TAG_HALF_WIDTH * i, z = cz + pz * TAG_HALF_WIDTH * i;
 					if (inside(occ, x, y, z)) continue;
-					if (Raycast.clear(occ, ox, oy, oz, x, y, z)) return true;
+					if (occ.clear(ox, oy, oz, x, y, z)) return true;
 				}
 			}
 		}
@@ -217,12 +216,18 @@ public final class LineOfSight {
 		return Math.max(1, Math.min(MAX_STEPS, (int) Math.ceil(len / GRID - 1e-9)));
 	}
 
-	/** A grid on one face: `plane` on `axis`, (a0..a1 in na steps) x (b0..b1 in nb steps) along the face. */
+	/**
+	 * A grid on one face: `plane` on `axis`, (a0..a1 in na steps) x (b0..b1 in nb steps) along the face. Without the
+	 * corners (the quick look had those) and without the edge at the low (-1) or high (1) end of a and of b, if that was
+	 * part of a face already done.
+	 */
 	private static boolean gridFace(Raycast.Occluder occ, double ox, double oy, double oz, int axis, double plane,
-			double a0, double a1, int na, double b0, double b1, int nb) {
+			double a0, double a1, int na, double b0, double b1, int nb, int doneA, int doneB) {
 		for (int i = 0; i <= na; i++) {
+			if (doneA < 0 && i == 0 || doneA > 0 && i == na) continue;
 			double a = a0 + (a1 - a0) * i / na;
 			for (int j = 0; j <= nb; j++) {
+				if (doneB < 0 && j == 0 || doneB > 0 && j == nb || (i == 0 || i == na) && (j == 0 || j == nb)) continue;
 				double b = b0 + (b1 - b0) * j / nb;
 				double x, y, z;
 				if (axis == 0) {
@@ -239,7 +244,7 @@ public final class LineOfSight {
 					z = plane;
 				}
 				if (inside(occ, x, y, z)) continue;
-				if (Raycast.clear(occ, ox, oy, oz, x, y, z)) return true;
+				if (occ.clear(ox, oy, oz, x, y, z)) return true;
 			}
 		}
 		return false;
@@ -307,7 +312,7 @@ public final class LineOfSight {
 				}
 			}
 			for (int i = 0; i < n; i++) {
-				if (Raycast.clear(occ, ox, oy, oz, pts[i * 3], pts[i * 3 + 1], pts[i * 3 + 2])) return true;
+				if (occ.clear(ox, oy, oz, pts[i * 3], pts[i * 3 + 1], pts[i * 3 + 2])) return true;
 			}
 		}
 		return false;

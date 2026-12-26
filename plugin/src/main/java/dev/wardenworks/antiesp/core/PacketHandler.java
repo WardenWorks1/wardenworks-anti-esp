@@ -12,6 +12,7 @@ import com.github.retrooper.packetevents.protocol.item.ItemStack;
 import com.github.retrooper.packetevents.protocol.packettype.PacketType;
 import com.github.retrooper.packetevents.protocol.packettype.PacketTypeCommon;
 import com.github.retrooper.packetevents.protocol.player.Equipment;
+import com.github.retrooper.packetevents.protocol.world.chunk.BaseChunk;
 import com.github.retrooper.packetevents.protocol.world.waypoint.AzimuthWaypointInfo;
 import com.github.retrooper.packetevents.protocol.world.waypoint.ChunkWaypointInfo;
 import com.github.retrooper.packetevents.protocol.world.waypoint.TrackedWaypoint;
@@ -40,6 +41,7 @@ import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerUn
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerUpdateLight;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerWaypoint;
 import io.github.retrooper.packetevents.util.SpigotConversionUtil;
+import it.unimi.dsi.fastutil.longs.LongArrayList;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Queue;
@@ -137,7 +139,7 @@ public final class PacketHandler extends PacketListenerAbstract {
 
 	private static void hold(PacketSendEvent event, Viewer v, PacketTypeCommon type) {
 		Object w;
-		if (type == PacketType.Play.Server.CHUNK_DATA) w = new WrapperPlayServerChunkData(event);
+		if (type == PacketType.Play.Server.CHUNK_DATA) w = chunk(new WrapperPlayServerChunkData(event));
 		else if (type == PacketType.Play.Server.UNLOAD_CHUNK) w = new WrapperPlayServerUnloadChunk(event);
 		else if (type == PacketType.Play.Server.BLOCK_CHANGE) w = new WrapperPlayServerBlockChange(event);
 		else if (type == PacketType.Play.Server.MULTI_BLOCK_CHANGE) w = new WrapperPlayServerMultiBlockChange(event);
@@ -150,6 +152,18 @@ public final class PacketHandler extends PacketListenerAbstract {
 		else w = new WrapperPlayServerBlockBreakAnimation(event);
 		event.setCancelled(true);
 		v.queue.add(w);
+	}
+
+	/** Looks through a chunk here already, so the tick doesn't have to. */
+	private static Viewer.ChunkIn chunk(WrapperPlayServerChunkData w) {
+		BaseChunk[] secs = w.getColumn().getChunks();
+		long[][] see = new long[secs.length][];
+		LongArrayList hide = new LongArrayList();
+		for (int s = 0; s < secs.length; s++) {
+			see[s] = Sections.seeThrough(secs[s]);
+			Sections.toHide(secs[s], s, hide);
+		}
+		return new Viewer.ChunkIn(w, see, hide);
 	}
 
 	/** Particles are held too: ones inside a hidden cave would give it away. */

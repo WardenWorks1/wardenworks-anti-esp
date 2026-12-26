@@ -30,6 +30,7 @@ public final class BlockTable {
 	/** Per id: where the other half of a double chest is, as (dx + 1) * 3 + (dz + 1); -1 for none. */
 	private static byte[] chestOther = new byte[0];
 	private static boolean[] waterlogged = new boolean[0];
+	private static boolean[] air = new boolean[0];
 	private static final Map<BlockData, Integer> ID_CACHE = new ConcurrentHashMap<>();
 
 	public static int AIR, STONE, DEEPSLATE, NETHERRACK, END_STONE, WATER;
@@ -53,7 +54,7 @@ public final class BlockTable {
 			if (st == null || st.getGlobalId() != n) break;
 			n++;
 		}
-		boolean[] see = new boolean[n], solid = new boolean[n], wet = new boolean[n];
+		boolean[] see = new boolean[n], solid = new boolean[n], wet = new boolean[n], air = new boolean[n];
 		byte[] other = new byte[n];
 		java.util.Arrays.fill(other, (byte) -1);
 		Material[] mat = new Material[n];
@@ -73,6 +74,7 @@ public final class BlockTable {
 				continue;
 			}
 			mat[id] = bd.getMaterial();
+			air[id] = mat[id].isAir();
 			if (bd instanceof org.bukkit.block.data.Waterlogged w && w.isWaterlogged()) wet[id] = true;
 			if (bd instanceof org.bukkit.block.data.type.Chest c && c.getType() != org.bukkit.block.data.type.Chest.Type.SINGLE) {
 				// Same as the game: the left half's other half is clockwise of where it faces, the right half's counterclockwise.
@@ -102,6 +104,7 @@ public final class BlockTable {
 		BlockTable.material = mat;
 		BlockTable.chestOther = other;
 		BlockTable.waterlogged = wet;
+		BlockTable.air = air;
 		AIR = idOf(Material.AIR.createBlockData());
 		STONE = idOf(Material.STONE.createBlockData());
 		DEEPSLATE = idOf(Material.DEEPSLATE.createBlockData());
@@ -137,6 +140,12 @@ public final class BlockTable {
 	public static boolean hideable(int id) {
 		boolean[] a = hideable;
 		return id >= 0 && id < a.length && a[id];
+	}
+
+	/** Air of any kind. */
+	public static boolean air(int id) {
+		boolean[] a = air;
+		return id < 0 || id >= a.length || a[id];
 	}
 
 	public static Material material(int id) {
