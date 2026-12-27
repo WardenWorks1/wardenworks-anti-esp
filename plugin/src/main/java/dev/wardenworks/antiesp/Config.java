@@ -277,8 +277,11 @@ public final class Config {
 				  // Players with this permission see everything (for staff). Ops don't get it unless you give it to them.
 				  "bypassPermission": %s,
 
-				  // Kept so the config matches the Fabric mod. The plugin doesn't send any stats yet.
+				  // Anonymous usage stats, so we can count how many servers use Anti-ESP. Every 30 minutes this sends the random
+				  // id below, the plugin and Minecraft version, the server software and how many players are online. No IP
+				  // addresses, player names or chat. Set to false to turn it off.
 				  "stats": %s,
+				  // Leave empty. Only for testing a stats receiver.
 				  "statsUrl": %s,
 				  "statsServerId": %s,
 

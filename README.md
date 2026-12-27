@@ -7,7 +7,7 @@ Grab a jar from [Releases](../../releases):
 - **Forge** (1.21.11 or 1.21.1): pick the jar for your version.
 - **NeoForge** (1.21.11 or 1.21.1): pick the jar for your version.
 
-0.1.14 is only for the plugin. The Fabric, Forge and NeoForge jars are in [0.1.13](../../releases/tag/v0.1.13).
+0.1.15 is only for the plugin. The Fabric, Forge and NeoForge jars are in [0.1.13](../../releases/tag/v0.1.13).
 
 On Paper or Purpur, turn off the built-in anti-xray (`anticheat.anti-xray.enabled: false` in the world config) or the two will fight over chunks.
 
@@ -52,7 +52,7 @@ The plugin got a lot lighter in 0.1.14. With 16 players moving around, mostly in
 
 ## Stats
 
-The Fabric, Forge and NeoForge versions send a small anonymous ping every 30 minutes so we can count how many servers use it. It has a random server id, the mod version, the Minecraft version and the player count. No names or chat, and we don't save IPs. Put `"stats": false` in the config to turn it off. The plugin doesn't send anything.
+Every version sends a small anonymous ping every 30 minutes so we can count how many servers use it (the plugin since 0.1.15). It has a random server id, the mod version, the Minecraft version, the server software and the player count. No names or chat, and we don't save IPs. Put `"stats": false` in the config to turn it off.
 
 ## Building
 

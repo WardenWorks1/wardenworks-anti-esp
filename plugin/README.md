@@ -48,7 +48,7 @@ The plugin can't hook the game the way the mod does, so some things work differe
 - When spectator or the bypass ends, chunks are re-sent with `World#refreshChunk`, which re-sends them to everyone who has them, not just that player.
 - Teammates far away show as a direction on the locator bar, not their exact spot.
 - Particles aren't filtered.
-- Stats aren't sent anywhere (the stats options are only kept so the config matches the mod).
+- Every 30 minutes it sends an anonymous ping so we can count how many servers use it (random server id, plugin and Minecraft version, server software, player count). `"stats": false` turns it off. If the Anti-Cheat is on the same server, both go under one id so it counts as one server.
 
 ## Folia
 

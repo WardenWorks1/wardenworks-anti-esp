@@ -58,6 +58,7 @@ public final class AntiEspPlugin extends JavaPlugin implements Listener {
 			if (Platform.PAPER) getServer().getPluginManager().registerEvents(new TickEnd(), this);
 		}
 		for (Player p : Bukkit.getOnlinePlayers()) join(p);
+		Stats.start(this);
 		getLogger().info("[Anti-ESP] Running on " + Bukkit.getName() + " " + Bukkit.getBukkitVersion()
 				+ (Platform.FOLIA ? " (Folia: one task per player)" : "") + (AntiEsp.locatorBar ? ", locator bar on" : "") + ".");
 		if (!Bukkit.getOnlinePlayers().isEmpty()) {
@@ -73,6 +74,7 @@ public final class AntiEspPlugin extends JavaPlugin implements Listener {
 
 	@Override
 	public void onDisable() {
+		Stats.stop();
 		AntiEsp.stop();
 		PacketEvents.getAPI().terminate();
 	}
